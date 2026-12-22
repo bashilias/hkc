@@ -1,0 +1,53 @@
+# Managed by HKC. Tetragon, runtime detection on every node (LOG-5); reasons
+# in documentation/runtime-detection.md. The rules are in
+# hkc-tetragon-policies.yaml.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: tetragon
+  namespace: kube-system
+spec:
+  targetNamespace: kube-system
+  # The pinned, checksum-verified chart, handed over inline: no chart
+  # repository is contacted (SC-4).
+  chartContent: {{ hkc_tetragon_chart.content }}
+  valuesContent: |-
+    # A security agent is the last pod a node should evict.
+    priorityClassName: system-node-critical
+    # SELinux (NODE-2): an eBPF agent needs the unconfined container type, as
+    # Cilium's own agent does; spc_t comes with container-selinux.
+    podSecurityContext:
+      seLinuxOptions:
+        type: spc_t
+        level: s0
+    tetragon:
+      image:
+        # Tag and digest: the digest decides what runs.
+        override: "quay.io/cilium/tetragon:v{{ hkc_tetragon_version }}@{{ hkc_tetragon_image_digest }}"
+      # LOG-5: events as JSON lines in /var/log/tetragon/tetragon.log for
+      # the log sender (LOG-3), rotated so they cannot fill the disk.
+      exportFilename: tetragon.log
+      exportFilePerm: "600"
+      exportFileMaxSizeMB: {{ hkc_tetragon_export_max_mb }}
+      exportFileMaxBackups: {{ hkc_tetragon_export_backups }}
+      exportFileCompress: false
+      # Drop kubelet health probes and processes outside pods; keep
+      # kube-system, where Traefik faces the internet.
+      exportDenyList: |-
+        {"health_check":true}
+        {"namespace":[""]}
+      # User IDs and capabilities in every event: shows processes running
+      # as root (LOG-6).
+      enableProcessCred: true
+      # No metrics server on the node's network; HKC runs no Prometheus.
+      prometheus:
+        enabled: false
+    # The log sender reads the file; no second copy in the pod logs.
+    export:
+      mode: ""
+    # The operator only installs the custom resource types; Helm does that
+    # here, so one component and its write access to CRDs fewer.
+    tetragonOperator:
+      enabled: false
+    crds:
+      installMethod: helm

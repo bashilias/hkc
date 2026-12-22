@@ -1,0 +1,129 @@
+# Managed by HKC. Longhorn with encrypted volumes;
+# reasons in documentation/storage.md.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: longhorn-system
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+# The chart is the pinned, checksum-verified file, handed over inline.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: longhorn
+  namespace: kube-system
+spec:
+  targetNamespace: longhorn-system
+  chartContent: {{ hkc_longhorn_chart.content }}
+  valuesContent: |-
+    persistence:
+      # hkc-encrypted below is the only default class.
+      defaultClass: false
+    csi:
+      # The CSI controller would otherwise read every Secret in the cluster;
+      # the encryption key is only needed on the nodes.
+      allowControllerSecretAccess: false
+    networkPolicies:
+      restrictInternalTraffic: true
+    longhornUI:
+      # Not exposed by HKC and without a login; not running it also means one
+      # service account token less. Operators who want it set a count here.
+      replicas: 0
+    defaultSettings:
+      defaultReplicaCount: {{ hkc_longhorn_replicas }}
+      # Nothing leaves the cluster unless the operator chooses it.
+      allowCollectingLonghornUsageMetrics: false
+      upgradeChecker: false
+      # Longhorn's default refuses to drain a node that holds a volume's last
+      # healthy replica. On one node every replica is the last, so kured
+      # could never reboot it; there the drain may go once the volume has
+      # stopped (its pod drained first). UPD-2, documentation/storage.md.
+      nodeDrainPolicy: {{ 'allow-if-replica-is-stopped' if hkc_cluster_nodes | length == 1 else 'block-if-contains-last-replica' }}
+{% if hkc_longhorn_backup | length > 0 %}
+    defaultBackupStore:
+      backupTarget: "{{ hkc_longhorn_backup.target }}"
+      backupTargetCredentialSecret: hkc-longhorn-backup
+{% endif %}
+---
+# Every volume is LUKS2-encrypted with the key in longhorn-crypto.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: hkc-encrypted
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "{{ hkc_longhorn_replicas }}"
+  staleReplicaTimeout: "2880"
+  encrypted: "true"
+  csi.storage.k8s.io/node-publish-secret-name: longhorn-crypto
+  csi.storage.k8s.io/node-publish-secret-namespace: longhorn-system
+  csi.storage.k8s.io/node-stage-secret-name: longhorn-crypto
+  csi.storage.k8s.io/node-stage-secret-namespace: longhorn-system
+  csi.storage.k8s.io/node-expand-secret-name: longhorn-crypto
+  csi.storage.k8s.io/node-expand-secret-namespace: longhorn-system
+---
+# NET-2: the default deny applies to longhorn-system too; these are
+# the connections Longhorn needs. Cilium adds them to Longhorn's own
+# NetworkPolicies (restrictInternalTraffic).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hkc-longhorn
+  namespace: longhorn-system
+spec:
+  endpointSelector: {}
+  ingress:
+    # Managers, engines and replicas talk to each other, also across nodes.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: longhorn-system
+    # The local node: iSCSI attach (3260) and the kubelet's health probes.
+    - fromEntities:
+        - host
+    # The API server calls Longhorn's admission and conversion webhooks.
+    # remote-node: an API server on another node reaches the pod from that
+    # node's tunnel address, which Cilium labels remote-node, not
+    # kube-apiserver. Outside the platform namespaces pods cannot use the
+    # host network (pod security): from there come the nodes' own
+    # processes and platform pods only.
+    - fromEntities:
+        - kube-apiserver
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "9501"
+              protocol: TCP
+            - port: "9502"
+              protocol: TCP
+    # Other nodes mount shared (ReadWriteMany) volumes over NFS.
+    - fromEntities:
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "2049"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: longhorn-system
+    - toEntities:
+        - kube-apiserver
+{% if hkc_longhorn_backup | length > 0 %}
+    # DR-3: the backup target.
+    - toCIDR:
+{% for cidr in hkc_longhorn_backup.cidrs %}
+        - "{{ cidr }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "{{ hkc_longhorn_backup.port | default(443) }}"
+              protocol: TCP
+{% endif %}

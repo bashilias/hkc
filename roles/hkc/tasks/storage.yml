@@ -1,0 +1,154 @@
+---
+# Longhorn with encrypted volumes (SEC-8). Reasons for
+# every setting in documentation/storage.md.
+
+- name: Check that a volume encryption key is set
+  ansible.builtin.assert:
+    that: hkc_longhorn_crypto_key | length >= 32
+    fail_msg: >-
+      Longhorn encrypts every volume and needs hkc_longhorn_crypto_key:
+      at least 32 characters, kept in a vault and copied outside the cluster.
+      Generate one with "openssl rand -base64 48", or set
+      hkc_longhorn_enabled: false.
+    quiet: true
+
+# iSCSI attaches volumes to the node; dm_crypt opens the encrypted ones.
+- name: Load Longhorn's kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/hkc-longhorn.conf
+    content: |
+      # Managed by HKC: Longhorn (documentation/storage.md).
+      iscsi_tcp
+      dm_crypt
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Load kernel modules
+
+- name: Load the modules now
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the iSCSI daemon
+  ansible.builtin.systemd_service:
+    name: iscsid
+    enabled: true
+    state: started
+
+# Servers only: the chart goes into RKE2's manifests folder; the Secrets are
+# written once, from the first server. Every node above loads the modules
+# and runs iscsid, because Longhorn keeps replicas on every node.
+- name: Install Longhorn
+  when: hkc_rke2_node_role == 'server'
+  block:
+    - name: Create the chart folder
+      ansible.builtin.file:
+        path: /var/lib/hkc/charts
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Download Longhorn's chart
+      ansible.builtin.get_url:
+        url: "{{ hkc_longhorn_chart_url }}"
+        dest: "/var/lib/hkc/charts/longhorn-{{ hkc_longhorn_version }}.tgz"
+        checksum: "sha256:{{ hkc_longhorn_chart_sha256 }}"
+        owner: root
+        group: root
+        mode: "0600"
+        timeout: 60
+      # GitHub's download servers stall now and then; the checksum still decides.
+      register: hkc_longhorn_download
+      until: hkc_longhorn_download is succeeded
+      retries: 4
+      delay: 15
+
+    - name: Read the chart
+      ansible.builtin.slurp:
+        src: "/var/lib/hkc/charts/longhorn-{{ hkc_longhorn_version }}.tgz"
+      register: hkc_longhorn_chart
+
+    # The key's namespace must exist before the key; RKE2 applies the rest of it
+    # (labels included) from the manifest below.
+    - name: Create Longhorn's namespace
+      ansible.builtin.shell:
+        cmd: >-
+          {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} get namespace longhorn-system
+          || {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} create namespace longhorn-system
+      register: hkc_longhorn_ns
+      changed_when: "'created' in hkc_longhorn_ns.stdout"
+      when: hkc_rke2_is_first_server | bool
+
+    # Applied with kubectl, not through RKE2's manifests folder, so the key is
+    # never stored in a file on the node. In etcd it is encrypted (SEC-3).
+    - name: Store the volume encryption key
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: longhorn-crypto
+          namespace: longhorn-system
+          data:
+            CRYPTO_KEY_VALUE: "{{ hkc_longhorn_crypto_key }}"
+            CRYPTO_KEY_PROVIDER: secret
+      when: hkc_rke2_is_first_server | bool
+
+    - name: Store the backup target's credentials
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: hkc-longhorn-backup
+          namespace: longhorn-system
+          data: "{{ hkc_longhorn_backup_keys | combine(hkc_longhorn_backup_ca) }}"
+        hkc_longhorn_backup_keys:
+          AWS_ACCESS_KEY_ID: "{{ hkc_longhorn_backup.access_key }}"
+          AWS_SECRET_ACCESS_KEY: "{{ hkc_longhorn_backup.secret_key }}"
+          AWS_ENDPOINTS: "{{ hkc_longhorn_backup.endpoint }}"
+        hkc_longhorn_backup_ca: >-
+          {{ {'AWS_CERT': hkc_longhorn_backup.endpoint_ca | trim}
+             if hkc_longhorn_backup.endpoint_ca is defined else {} }}
+      when: hkc_longhorn_backup | length > 0 and hkc_rke2_is_first_server | bool
+
+    - name: Configure Longhorn
+      ansible.builtin.template:
+        src: hkc-longhorn.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-longhorn.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Wait until Longhorn is running
+      ansible.builtin.command:
+        argv:
+          - "{{ hkc_rke2_kubectl }}"
+          - --kubeconfig
+          - "{{ hkc_rke2_kubeconfig }}"
+          - -n
+          - longhorn-system
+          - rollout
+          - status
+          - "{{ item }}"
+          - --timeout=30s
+      loop:
+        - daemonset/longhorn-manager
+        - deployment/longhorn-driver-deployer
+        - daemonset/longhorn-csi-plugin
+      register: hkc_longhorn_ready
+      until: hkc_longhorn_ready.rc == 0
+      retries: 40
+      delay: 15
+      changed_when: false
+
+    - name: Schedule volume backups
+      ansible.builtin.template:
+        src: hkc-longhorn-backup.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-longhorn-backup.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      when: hkc_longhorn_backup | length > 0
+
+    - name: Remove the backup schedule when no target is set
+      ansible.builtin.file:
+        path: /var/lib/rancher/rke2/server/manifests/hkc-longhorn-backup.yaml
+        state: absent
+      when: hkc_longhorn_backup | length == 0

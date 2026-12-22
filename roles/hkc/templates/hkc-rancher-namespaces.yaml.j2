@@ -1,0 +1,15 @@
+# Managed by HKC. Rancher's namespaces that run below the cluster's default
+# "restricted" (documentation/rancher.md). Rancher's pods set no
+# seccomp profile, run as root or keep capabilities: "baseline" is the
+# strictest level they pass. They are platform namespaces.
+{% for ns, level in hkc_rancher_namespaces.items() if level != 'restricted' %}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ns }}
+  labels:
+    pod-security.kubernetes.io/enforce: {{ level }}
+    pod-security.kubernetes.io/audit: {{ level }}
+    pod-security.kubernetes.io/warn: {{ level }}
+{% endfor %}

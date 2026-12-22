@@ -1,0 +1,124 @@
+---
+# Tetragon, runtime detection on every node (LOG-5) with HKC's
+# starting rules (LOG-6). Reasons for every setting in
+# documentation/runtime-detection.md.
+
+# Created here rather than by the chart, so it is closed to other users and
+# carries the label of /var/log (var_log_t) from the start.
+- name: Create Tetragon's export folder
+  ansible.builtin.file:
+    path: /var/log/tetragon
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Create the chart folder
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.file:
+    path: /var/lib/hkc/charts
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# SC-4: pinned version and SHA-256, the digest helm.cilium.io's index lists.
+- name: Download Tetragon's chart
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.get_url:
+    url: "{{ hkc_tetragon_chart_url }}"
+    dest: "/var/lib/hkc/charts/tetragon-{{ hkc_tetragon_version }}.tgz"
+    checksum: "sha256:{{ hkc_tetragon_chart_sha256 }}"
+    owner: root
+    group: root
+    mode: "0600"
+    timeout: 60
+  # Download sites sometimes stall; a retry fetches and checks it again.
+  register: hkc_tetragon_chart_download
+  until: hkc_tetragon_chart_download is succeeded
+  retries: 4
+  delay: 15
+
+- name: Read the chart
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.slurp:
+    src: "/var/lib/hkc/charts/tetragon-{{ hkc_tetragon_version }}.tgz"
+  register: hkc_tetragon_chart
+
+- name: Configure Tetragon
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.template:
+    src: hkc-tetragon.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/hkc-tetragon.yaml
+    owner: root
+    group: root
+    mode: "0600"
+
+# A file of its own: RKE2 can only apply it once the chart has created
+# Tetragon's resource types and a failing file is retried as a whole.
+- name: Configure Tetragon's rules
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.template:
+    src: hkc-tetragon-policies.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/hkc-tetragon-policies.yaml
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Wait until Tetragon runs on every node
+  when: hkc_rke2_node_role == 'server'
+  block:
+    - name: Wait for Tetragon's daemonset
+      ansible.builtin.command:
+        argv:
+          - "{{ hkc_rke2_kubectl }}"
+          - --kubeconfig
+          - "{{ hkc_rke2_kubeconfig }}"
+          - -n
+          - kube-system
+          - rollout
+          - status
+          - daemonset/tetragon
+          - --timeout=30s
+      register: hkc_tetragon_ready
+      until: hkc_tetragon_ready.rc == 0
+      retries: 40
+      delay: 15
+      changed_when: false
+  rescue:
+    # What the operator needs to see first: the Helm job and the agent's log.
+    - name: Collect why Tetragon does not run
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          k() { {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} -n kube-system "$@"; }
+          k get pods -o wide -l 'app.kubernetes.io/name=tetragon'
+          k logs job/helm-install-tetragon --tail=30
+          k describe pods -l 'app.kubernetes.io/name=tetragon' | tail -n 30
+          k logs -l 'app.kubernetes.io/name=tetragon' --all-containers --prefix --tail=40
+        executable: /bin/bash
+      register: hkc_tetragon_why
+      changed_when: false
+      failed_when: false
+    - name: Fail with what was collected
+      ansible.builtin.fail:
+        msg: "Tetragon is not running on every node.\n{{ hkc_tetragon_why.stdout }}\n{{ hkc_tetragon_why.stderr }}"
+
+# LOG-6: the rules exist once RKE2 has applied the file above.
+- name: Wait until Tetragon's rules are in place
+  when: hkc_rke2_node_role == 'server'
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - get
+      - tracingpolicies.cilium.io
+      - hkc-sensitive-files
+      - hkc-metadata-access
+      - hkc-privilege-change
+  register: hkc_tetragon_rules
+  until: hkc_tetragon_rules.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false

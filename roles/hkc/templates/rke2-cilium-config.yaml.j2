@@ -1,0 +1,17 @@
+# Managed by HKC. Settings for RKE2's Cilium chart; reasons in
+# documentation/network-traffic.md.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-cilium
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    operator:
+      replicas: {{ hkc_rke2_cilium_operator_replicas }}
+    hostFirewall:
+      enabled: true
+    encryption:
+      enabled: true
+      type: wireguard
+    policyAuditMode: {{ hkc_host_firewall_audit | bool | lower }}

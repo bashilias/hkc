@@ -1,0 +1,30 @@
+# Managed by HKC. kured reboots nodes that need it after an update, one at a
+# time, draining each first (UPD-2;
+# reasons in documentation/updates-and-upgrades.md).
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: kured
+  namespace: kube-system
+spec:
+  targetNamespace: kube-system
+  chartContent: {{ hkc_kured_chart.content }}
+  valuesContent: |-
+    image:
+      repository: ghcr.io/kubereboot/kured
+      tag: "{{ hkc_kured_image_tag }}"
+    configuration:
+      rebootSentinel: /var/run/reboot-required
+      period: "{{ hkc_kured_period }}"
+      startTime: "{{ hkc_kured_start_time }}"
+      endTime: "{{ hkc_kured_end_time }}"
+{% if hkc_kured_reboot_days | length > 0 %}
+      rebootDays: {{ hkc_kured_reboot_days | to_json }}
+{% endif %}
+      timeZone: UTC
+      concurrency: 1
+      forceReboot: false
+      annotateNodes: true
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {memory: 128Mi}

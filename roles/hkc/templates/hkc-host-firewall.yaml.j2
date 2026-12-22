@@ -1,0 +1,65 @@
+# Managed by HKC. The host firewall (NODE-9); reasons in
+# documentation/network-traffic.md. Once a node has a host policy, Cilium drops
+# every incoming connection this policy does not allow. Outgoing traffic is not
+# limited here.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-host-firewall
+spec:
+  description: "HKC host firewall: cluster traffic, SSH and the API from the administration networks, HTTP and HTTPS to the ingress controller"
+  nodeSelector: {}
+  ingress:
+    # Pods, nodes, the API server and Cilium's health checks.
+    - fromEntities:
+        - cluster
+{% if hkc_node_cidrs | length > 0 %}
+    # Joining nodes, before Cilium knows them: RKE2's join port, the API,
+    # the kubelet, etcd, Cilium's health checks, VXLAN and WireGuard.
+    - fromCIDR:
+{% for cidr in hkc_node_cidrs %}
+        - "{{ cidr }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "9345"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+            - port: "10250"
+              protocol: TCP
+            - port: "2379"
+              protocol: TCP
+            - port: "2380"
+              protocol: TCP
+            - port: "4240"
+              protocol: TCP
+            - port: "8472"
+              protocol: UDP
+            - port: "51871"
+              protocol: UDP
+{% endif %}
+    # Administration: SSH for Ansible, the Kubernetes API for kubectl.
+    - fromCIDR:
+{% for cidr in hkc_admin_cidrs %}
+        - "{{ cidr }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "22"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+{% if hkc_ingress_cidrs | length > 0 %}
+    # The ingress controller (Traefik) on its host ports.
+    - fromCIDR:
+{% for cidr in hkc_ingress_cidrs %}
+        - "{{ cidr }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP
+            - port: "443"
+              protocol: TCP
+{% endif %}

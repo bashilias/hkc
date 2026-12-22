@@ -1,0 +1,163 @@
+---
+# Supply chain (SC-1, SC-2, SC-5). Reasons for
+# every setting in documentation/supply-chain.md. The registry
+# allowlist itself is an admission policy in hkc-admission-policies.yaml.
+
+- name: Check the registry prefixes
+  ansible.builtin.assert:
+    that:
+      - hkc_registry_prefixes | select('match', '^[^/]+/(.+/)?$') | list == hkc_registry_prefixes
+    fail_msg: >-
+      Every entry of hkc_image_registries and hkc_image_registries_extra is a
+      registry host with an optional path, ending in "/", for example
+      "registry.example.com/team/" (SC-1). Not valid:
+      {{ hkc_registry_prefixes | reject('match', '^[^/]+/(.+/)?$') | join(', ') }}
+    quiet: true
+  vars:
+    hkc_registry_prefixes: "{{ hkc_image_registries + hkc_image_registries_extra }}"
+
+- name: Create the chart folder
+  ansible.builtin.file:
+    path: /var/lib/hkc/charts
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+  when: hkc_policy_controller_enabled or hkc_trivy_enabled
+
+# --- SC-2: image signatures ------------------------------------------------
+
+- name: Download policy-controller's chart
+  ansible.builtin.get_url:
+    url: "{{ hkc_policy_controller_chart_url }}"
+    dest: "/var/lib/hkc/charts/policy-controller-{{ hkc_policy_controller_chart_version }}.tgz"
+    checksum: "sha256:{{ hkc_policy_controller_chart_sha256 }}"
+    owner: root
+    group: root
+    mode: "0600"
+    timeout: 60
+  # GitHub's download servers stall now and then; the checksum still decides.
+  register: hkc_policy_controller_download
+  until: hkc_policy_controller_download is succeeded
+  retries: 4
+  delay: 15
+  when: hkc_policy_controller_enabled
+
+- name: Read policy-controller's chart
+  ansible.builtin.slurp:
+    src: "/var/lib/hkc/charts/policy-controller-{{ hkc_policy_controller_chart_version }}.tgz"
+  register: hkc_policy_controller_chart
+  when: hkc_policy_controller_enabled
+
+- name: Configure policy-controller
+  ansible.builtin.template:
+    src: hkc-policy-controller.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/hkc-policy-controller.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  when: hkc_policy_controller_enabled
+
+- name: Wait until policy-controller is running
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - -n
+      - cosign-system
+      - rollout
+      - status
+      - deployment/policy-controller-webhook
+      - --timeout=30s
+  register: hkc_policy_controller_ready
+  until: hkc_policy_controller_ready.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+  when: hkc_policy_controller_enabled
+
+# policy-controller's webhook validates these, so they come after it runs.
+- name: Write the signature policies
+  ansible.builtin.template:
+    src: hkc-image-signature-policies.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/hkc-image-signature-policies.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  register: hkc_signature_policies
+  when: hkc_policy_controller_enabled
+
+# RKE2 applies the file in the background; a policy the webhook refuses would
+# only show in RKE2's log. A server-side dry run shows it here.
+- name: Check the signature policies with policy-controller
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - apply
+      - --dry-run=server
+      - -f
+      - /var/lib/rancher/rke2/server/manifests/hkc-image-signature-policies.yaml
+  register: hkc_signature_dry_run
+  until: hkc_signature_dry_run.rc == 0
+  retries: 10
+  delay: 15
+  changed_when: false
+  when: hkc_policy_controller_enabled and hkc_image_signature_policies | length > 0
+
+# --- SC-5: vulnerability scanning ------------------------------------------
+
+- name: Download Trivy Operator's chart
+  ansible.builtin.get_url:
+    url: "{{ hkc_trivy_chart_url }}"
+    dest: "/var/lib/hkc/charts/trivy-operator-{{ hkc_trivy_chart_version }}.tgz"
+    checksum: "sha256:{{ hkc_trivy_chart_sha256 }}"
+    owner: root
+    group: root
+    mode: "0600"
+    timeout: 60
+  # GitHub's download servers stall now and then; the checksum still decides.
+  register: hkc_trivy_download
+  until: hkc_trivy_download is succeeded
+  retries: 4
+  delay: 15
+  when: hkc_trivy_enabled
+
+- name: Read Trivy Operator's chart
+  ansible.builtin.slurp:
+    src: "/var/lib/hkc/charts/trivy-operator-{{ hkc_trivy_chart_version }}.tgz"
+  register: hkc_trivy_chart
+  when: hkc_trivy_enabled
+
+- name: Configure Trivy Operator
+  ansible.builtin.template:
+    src: hkc-trivy.yaml.j2
+    dest: /var/lib/rancher/rke2/server/manifests/hkc-trivy.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  when: hkc_trivy_enabled
+
+- name: Wait until Trivy Operator is running
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - -n
+      - trivy-system
+      - rollout
+      - status
+      - "{{ item }}"
+      - --timeout=30s
+  loop:
+    - deployment/trivy-operator
+    - statefulset/trivy-server
+  register: hkc_trivy_ready
+  until: hkc_trivy_ready.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+  when: hkc_trivy_enabled

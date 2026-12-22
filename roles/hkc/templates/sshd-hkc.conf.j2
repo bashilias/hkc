@@ -1,0 +1,16 @@
+# Managed by HKC. Reasons in documentation/hardening.md. sshd uses the first
+# value it reads and this folder is read before the distribution's defaults.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+MaxAuthTries 3
+LoginGraceTime 30
+ClientAliveInterval {{ hkc_ssh_idle_timeout // 2 }}
+ClientAliveCountMax 2
+X11Forwarding no
+AllowAgentForwarding no
+AllowTcpForwarding no
+PermitTunnel no
+Ciphers {{ hkc_ssh_ciphers | join(',') }}
+MACs {{ hkc_ssh_macs | join(',') }}

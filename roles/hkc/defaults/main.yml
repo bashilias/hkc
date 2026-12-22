@@ -1,0 +1,461 @@
+---
+# Operating systems the role is tested on. See documentation/configuration.md.
+hkc_node_supported_os:
+  - opensuse-leap-micro
+  - sl-micro
+
+# RKE2 minor version. The release names the exact version it was tested
+# with (UPD-1); this only selects the package repository.
+hkc_rke2_minor: "1.37"
+# UPD-3: longest wait for a node to drain before an upgrade.
+# A drain that cannot finish (a PodDisruptionBudget nobody can satisfy, or
+# Longhorn holding a volume's last replica) stops the run instead of forcing.
+hkc_upgrade_drain_timeout: 900s
+
+# Rancher's package signing key, vendored in files/. Checked by
+# tools/check-keys.sh against this fingerprint.
+hkc_rke2_rpm_key_fingerprint: C8CFF216455126E9B9C918BE925EA29AE257814A
+
+# Cilium's operator runs two replicas that never share a node; on a
+# single-node cluster the second one stays pending.
+hkc_rke2_cilium_operator_replicas: >-
+  {{ 1 if (groups['hkc_servers'] + groups.get('hkc_agents', [])) | length == 1 else 2 }}
+
+# Joining several nodes. Each is set per host or for all, as needed.
+# The address this node uses for cluster traffic. Empty: RKE2 picks the
+# interface with the default route. Set it when nodes have a separate
+# network for cluster traffic.
+hkc_rke2_node_ip: ""
+# Where joining nodes reach the first server (or a load balancer in front of
+# all servers), without scheme or port. Default: the first server's
+# hkc_rke2_node_ip, else its ansible_host.
+hkc_rke2_server_address: >-
+  {{ hostvars[groups['hkc_servers'] | first].hkc_rke2_node_ip | default('', true)
+     or hostvars[groups['hkc_servers'] | first].ansible_host
+     | default(groups['hkc_servers'] | first) }}
+# The cluster's join token, from a vault. Empty: the first server makes one
+# and the role reads it from there for the other nodes, without logging it.
+# Set it to be able to rebuild the first server with the same token.
+hkc_rke2_token: ""
+# NODE-9: networks the nodes reach each other on. The host firewall opens the
+# join and cluster ports to these; once a node has joined, Cilium knows it
+# and allows its traffic anyway. Required with more than one node.
+hkc_node_cidrs: []
+# DR-6: fewer than three servers, or an even number, fails the
+# audit unless this is true; it then reports the choice as the operator's.
+hkc_single_server_ok: false
+
+hkc_rke2_kubeconfig: /etc/rancher/rke2/rke2.yaml
+hkc_rke2_kubectl: /var/lib/rancher/rke2/bin/kubectl
+
+# NODE-7: most processes one pod may run, so a fork bomb in one pod cannot
+# exhaust the node. 4096 is well above what normal workloads use.
+hkc_kubelet_pod_max_pids: 4096
+
+# UPD-4: the kubelet removes images no pod uses once the image disk is this
+# full (percent), down to the low mark. Kubernetes' defaults, set explicitly
+# so the audit can check them. Images an upgrade replaced go this way.
+hkc_kubelet_image_gc_high: 85
+hkc_kubelet_image_gc_low: 80
+
+# CP-5, NODE-7: TLS 1.2 cipher suites allowed for the kubelet. Only ECDHE with
+# AES-GCM or ChaCha20 (forward secrecy, authenticated encryption), the list CIS
+# recommends. TLS 1.3 suites are fixed by Go and need no setting.
+hkc_tls_cipher_suites:
+  - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+  - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+  - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+  - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+  - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305
+  - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305
+
+# NODE-10: SSH sessions with no traffic for this many seconds are closed
+# (NIS2 annex 11.6.2(e)). sshd checks every half of it, twice.
+hkc_ssh_idle_timeout: 900
+
+# NODE-10: SSH ciphers and MACs. Authenticated encryption and
+# encrypt-then-MAC with SHA-2 only; drops the CTR ciphers and the SHA-1 MACs
+# Leap Micro 6.2 still allows. Key exchange keeps the distribution's list,
+# which already prefers post-quantum hybrids.
+hkc_ssh_ciphers:
+  - chacha20-poly1305@openssh.com
+  - aes256-gcm@openssh.com
+  - aes128-gcm@openssh.com
+hkc_ssh_macs:
+  - hmac-sha2-512-etm@openssh.com
+  - hmac-sha2-256-etm@openssh.com
+  - umac-128-etm@openssh.com
+
+# The audit (documentation/the-audit.md).
+hkc_version: "0.1.0"
+hkc_audit_report_dir: "{{ lookup('ansible.builtin.env', 'PWD') }}/hkc-audit"
+# kube-bench, pinned (SC-4). rke2-cis-1.9 is the newest RKE2 benchmark it has.
+hkc_kube_bench_version: "0.17.0"
+hkc_kube_bench_sha256: 6cdba6e4a191beca209270b4ff8d4f49405a865532b648f29c3b97ab110567ff
+hkc_kube_bench_benchmark: rke2-cis-1.9
+hkc_kube_bench_url: >-
+  https://github.com/aquasecurity/kube-bench/releases/download/v{{ hkc_kube_bench_version
+  }}/kube-bench_{{ hkc_kube_bench_version }}_linux_amd64.tar.gz
+# kube-bench failures fail the audit, except the published ones below (EVD-4).
+hkc_audit_enforce_kube_bench: true
+
+# kube-bench failures HKC publishes as exceptions (EVD-4), with the reason. An
+# exception covers a failure only if every non-compliant finding matches
+# "allowed", so anything new still fails the audit. Reasons:
+# documentation/the-audit.md.
+hkc_kube_bench_exceptions:
+  "5.1.3":
+    reason: >-
+      Kubernetes' own storage version migrator controller needs list and patch
+      on all resources; its built-in role is newer than kube-bench's allowlist
+    allowed:
+      - "clusterrole_name: system:controller:storage-version-migrator-controller "
+# Added while Longhorn is on.
+hkc_kube_bench_exceptions_longhorn:
+  "5.1.3":
+    reason: >-
+      Longhorn's own roles manage its custom resources with wildcard verbs.
+    allowed:
+      - "role_name: longhorn +role_namespace: longhorn-system "
+      - "clusterrole_name: longhorn-role "
+  "5.1.6":
+    reason: >-
+      Longhorn's controllers and CSI sidecars use the Kubernetes API with their
+      own service accounts; their pods just do not declare it.
+    allowed:
+      - "namespace: longhorn-system pod_name: \\S+ service_account: longhorn-(csi-)?service-account "
+
+# NODE-9, NODE-10: networks administrators connect from. Only these reach SSH
+# and the Kubernetes API from outside the cluster. Required: the role stops if
+# it is empty or if Ansible's own connection does not come from one of them.
+hkc_admin_cidrs: []
+
+# NODE-9: true makes Cilium log what its policies would drop instead of
+# dropping it. For rolling the firewall out on an existing cluster. It applies
+# to every Cilium policy, so leave it false once the rules are confirmed.
+hkc_host_firewall_audit: false
+
+# Who may reach the ingress controller on ports 80 and 443 (NODE-9).
+# Everyone by default, because serving applications is what it is for. Narrow
+# it to a load balancer's addresses when one sits in front of the nodes; an
+# empty list closes both ports.
+hkc_ingress_cidrs: ["0.0.0.0/0"]
+
+# RKE2's own namespaces. The network default deny leaves them
+# alone, because RKE2's CIS profile gives them network policies of its own
+# (NET-2, NET-3); pod security and HKC's admission rules exempt them.
+hkc_system_namespaces:
+  - kube-system
+
+# Namespaces of platform components HKC installs, such as Longhorn. They
+# are exempt from HKC's workload admission rules and may carry the pod
+# security label "privileged"; the network default deny still applies to them.
+# hkc-logging holds the log sender while a log destination is set (LOG-3).
+# Rancher's namespaces are listed while Rancher is on.
+hkc_platform_namespaces: >-
+  {{ (['longhorn-system'] if hkc_longhorn_enabled else [])
+     + (['hkc-logging'] if hkc_log_destination | length > 0 else [])
+     + (hkc_rancher_namespaces.keys() | list if hkc_rancher_enabled else []) }}
+
+# NET-4: cloud metadata services no pod may reach. 169.254.169.254 serves AWS,
+# Azure, Google Cloud, OpenStack, Hetzner and most others; fd00:ec2::254 is
+# AWS over IPv6; 100.100.100.200 is Alibaba Cloud.
+hkc_net_metadata_cidrs:
+  - 169.254.169.254/32
+  - fd00:ec2::254/128
+  - 100.100.100.200/32
+
+# IAM-1: sign-in through the operator's OIDC identity provider,
+# for example Microsoft Entra ID or Keycloak. Empty: not configured and the
+# audit reports sign-in as the operator's responsibility. Users and groups get
+# the prefix, so they cannot pose as Kubernetes' own system: names.
+hkc_oidc_issuer_url: ""
+hkc_oidc_client_id: ""
+hkc_oidc_username_claim: email
+hkc_oidc_groups_claim: groups
+hkc_oidc_prefix: "oidc:"
+# PEM certificate(s) to trust for the issuer's HTTPS, for an identity provider
+# behind a private CA. Empty: the node's system trust store.
+hkc_oidc_certificate_authority: ""
+
+# Longhorn; reasons in documentation/storage.md.
+hkc_longhorn_enabled: true
+hkc_longhorn_packages: [open-iscsi, nfs-client, cryptsetup, device-mapper]
+hkc_longhorn_version: "1.13.1"
+hkc_longhorn_chart_sha256: 8f1fce6959cb6fd900213d56a2b9ae39764302bfc26f08df6e81d12c7f834f4d
+hkc_longhorn_chart_url: >-
+  https://github.com/longhorn/charts/releases/download/longhorn-{{ hkc_longhorn_version
+  }}/longhorn-{{ hkc_longhorn_version }}.tgz
+# Copies of each volume on different nodes. 3 needs three nodes with storage.
+hkc_longhorn_replicas: 3
+# The LUKS key for every volume, at least 32 characters, from a vault
+# (for example ansible-vault). Keep a copy outside the cluster: volume backups
+# are encrypted with it and cannot be restored without it. Required while
+# Longhorn is on. Generate one with: openssl rand -base64 48
+hkc_longhorn_crypto_key: ""
+# DR-3: volume backups to S3-compatible storage the operator provides. Empty:
+# none and the audit reports DR-3 as the operator's. Keys: target
+# ("s3://bucket@region/"), endpoint (https://...), access_key, secret_key,
+# cidrs (addresses of the endpoint, for the network rule) and optionally
+# port (default 443) and endpoint_ca (PEM). Credentials from a vault.
+hkc_longhorn_backup: {}
+# Every night at 02:00, two weeks kept, for every volume.
+hkc_longhorn_backup_schedule: "0 2 * * *"
+hkc_longhorn_backup_retain: 14
+
+# DR-1: etcd snapshots every 6 hours, a week of them kept on each server.
+# RKE2's default is every 12 hours, 5 kept.
+hkc_etcd_snapshot_schedule: "0 */6 * * *"
+hkc_etcd_snapshot_retention: 28
+# DR-2: copies off the nodes, to S3-compatible storage the operator provides.
+# Empty: none and the audit reports DR-2 as the operator's. Keys: endpoint,
+# bucket, access_key, secret_key and optionally folder, region, endpoint_ca
+# (PEM). Credentials from a vault; they are stored as a Secret, not in RKE2's
+# configuration file. The bucket should encrypt what it stores.
+hkc_etcd_s3: {}
+
+# NODE-2: pods that may run with SELinux type spc_t, which SELinux does not
+# confine, as "namespace/Kind/owner". The audit names each one it finds and
+# fails on any other. Reasons in documentation/the-audit.md.
+hkc_selinux_unconfined_allowed:
+  # Cilium loads eBPF programs and runs the node's networking; its chart,
+  # which RKE2 ships, sets spc_t.
+  - kube-system/DaemonSet/cilium
+  # Tetragon loads eBPF programs that watch every process on the node.
+  - kube-system/DaemonSet/tetragon
+  # Fluent Bit reads the node's log files, auditd's included, which
+  # container_t may not read. Root without capabilities, read-only.
+  - hkc-logging/DaemonSet/fluent-bit
+
+# NODE-2: SELinux denials the audit reports but does not fail on, each a gap
+# in the distribution's policy with no effect, matched as narrowly as
+# possible. Reasons in documentation/the-audit.md.
+hkc_selinux_known_denials:
+  # open-iscsi reads the metadata of Longhorn's dm-crypt devices.
+  # yamllint disable-line rule:line-length
+  - 'denied +\{ getattr \} for +pid=[0-9]+ comm="iscsid" path="/dev/dm-[0-9]+" .* scontext=system_u:system_r:iscsid_t:s0 tcontext=system_u:object_r:fixed_disk_device_t:s0 tclass=blk_file '
+
+# Logs; reasons in documentation/logging.md.
+# LOG-3, LOG-4: one destination off the cluster for the API
+# server's audit log, the node journal, auditd, container logs and Tetragon's
+# events, sent by Fluent Bit with a buffer on disk. Empty: no sender and the
+# audit reports LOG-3 as the operator's. Keys:
+#   type: syslog (RFC 5424 over TLS, RFC 5425 framing) or otlp
+#         (OpenTelemetry logs over HTTPS)
+#   host, port: the receiver
+#   cidrs: the receiver's addresses, for the network rule (list)
+#   ca: PEM certificate(s) to trust; default: the image's trust store
+#   server_name: name checked in the receiver's certificate; default: host
+#   client_cert, client_key: PEM, for receivers that require a client
+#     certificate. The key from a vault
+#   headers: (otlp only) HTTP headers such as Authorization; from a vault
+#   uri: (otlp only) default /v1/logs
+hkc_log_destination: {}
+# Most disk space on each node the buffer may use while the destination is
+# down. Beyond it the oldest buffered logs are dropped.
+hkc_log_buffer_limit: 2G
+# Longest syslog message in bytes; longer ones are cut. RFC 5424's default
+# of 2048 would cut most audit events that carry a request body.
+hkc_log_syslog_max_size: 65536
+# Fluent Bit's chart and image, pinned (SC-4). The image is the one the chart
+# names for this version, from GitHub's registry, pinned by digest.
+hkc_log_chart_version: "0.59.1"
+hkc_log_chart_sha256: 70939ed6e8cb81c89aeb97e951a482f16f69b945cac8dbcf14acff2e43b05963
+hkc_log_chart_url: >-
+  https://github.com/fluent/helm-charts/releases/download/fluent-bit-{{ hkc_log_chart_version
+  }}/fluent-bit-{{ hkc_log_chart_version }}.tgz
+hkc_log_image_repository: ghcr.io/fluent/fluent-bit
+hkc_log_image_tag: "5.2.2"
+hkc_log_image_digest: sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
+
+# Tetragon, runtime detection on every node (LOG-5, LOG-6; reasons in
+# documentation/runtime-detection.md).
+hkc_tetragon_enabled: true
+hkc_tetragon_version: "1.8.0"
+# The digest helm.cilium.io's index lists for this chart, checked 2026-12-21.
+hkc_tetragon_chart_sha256: 38a10bca4bffd3efac7cbcc7f99b24dbcd3ef76402aa7bbb72c0b2e2dc0c8111
+hkc_tetragon_chart_url: "https://helm.cilium.io/tetragon-{{ hkc_tetragon_version }}.tgz"
+# The digest of the agent's image quay.io/cilium/tetragon at the chart's tag
+# (the multi-architecture index). Change it together with the version.
+hkc_tetragon_image_digest: sha256:5ed9088a1582131d71b06c98e0d549a37a71ae63ab13aabefc7a47553c822a9d
+# Rotation of /var/log/tetragon/tetragon.log: at most this many MB per file
+# and this many old files, so at most 300 MB on the node.
+hkc_tetragon_export_max_mb: 50
+hkc_tetragon_export_backups: 5
+
+# UPD-2: kured reboots nodes after updates, one at a time.
+hkc_kured_enabled: true
+hkc_kured_chart_version: "6.1.0"
+hkc_kured_chart_sha256: 9451342cd13283a626fa63671eb593e88f734a848bdc02f49d42fd1b4ac224db
+hkc_kured_chart_url: >-
+  https://github.com/kubereboot/charts/releases/download/kured-{{ hkc_kured_chart_version
+  }}/kured-{{ hkc_kured_chart_version }}.tgz
+# kured 1.23.0, pinned by the digest of its multi-architecture index.
+hkc_kured_image_tag: "1.23.0@sha256:8dfd3c2e889337595731d801afc5c031b545876a29427897b3f711d2983f30c4"
+# How often kured looks for a node that needs a reboot.
+hkc_kured_period: "1h"
+# When reboots may happen, in UTC. Default: any time on any day.
+hkc_kured_start_time: "0:00"
+hkc_kured_end_time: "23:59"
+# Days reboots may happen, for example ["sa", "su"]. Empty: every day.
+hkc_kured_reboot_days: []
+
+# Supply chain; reasons in documentation/supply-chain.md.
+# SC-1: outside hkc_system_namespaces, every image must start with one of
+# these prefixes. Full prefixes ending in "/": "docker.io/longhornio/", never
+# "docker.io". An image without a registry counts as Docker Hub's
+# ("nginx" is docker.io/library/nginx). This list holds what HKC's own
+# components use; add your registries to hkc_image_registries_extra.
+hkc_image_registries: >-
+  {{ (['docker.io/longhornio/'] if hkc_longhorn_enabled else [])
+     + ([hkc_log_image_repository | regex_replace('[^/]+$', '')] if hkc_log_destination | length > 0 else [])
+     + (['ghcr.io/sigstore/policy-controller/'] if hkc_policy_controller_enabled else [])
+     + (['mirror.gcr.io/aquasec/'] if hkc_trivy_enabled else [])
+     + (['docker.io/rancher/'] if hkc_rancher_enabled else []) }}
+hkc_image_registries_extra: []
+# NET-2: host names the signature checker and the scanner may connect to on
+# port 443, to fetch images and signatures. Cilium matches them in DNS
+# answers; "*" stands for one DNS label or part of it. Covers the registries
+# above, kube-system's (Docker Hub, quay.io) and where they redirect
+# downloads. Add the hosts of your registries to hkc_registry_fqdns_extra.
+hkc_registry_fqdns:
+  - "*.docker.io"
+  - "*.docker.com"
+  - "docker-images-prod.*.r2.cloudflarestorage.com"
+  - ghcr.io
+  - pkg-containers.githubusercontent.com
+  - mirror.gcr.io
+  - quay.io
+  - "*.quay.io"
+hkc_registry_fqdns_extra: []
+
+# SC-2: Sigstore's policy-controller. It checks signatures only in
+# namespaces labelled policy.sigstore.dev/include=true and there it admits an
+# image only if a policy below matches it and its signature verifies.
+hkc_policy_controller_enabled: true
+# Two webhook replicas on two nodes keep admission working during a drain.
+hkc_policy_controller_replicas: "{{ 1 if (hkc_cluster_nodes | length) == 1 else 2 }}"
+hkc_policy_controller_chart_version: "0.10.8"
+hkc_policy_controller_chart_sha256: 71ecc9f1168dd7ad04b2f7456c2d492b5ca3e09a31883bb71f6369213ceeb814
+hkc_policy_controller_chart_url: >-
+  https://github.com/sigstore/helm-charts/releases/download/policy-controller-{{
+  hkc_policy_controller_chart_version }}/policy-controller-{{ hkc_policy_controller_chart_version }}.tgz
+# The chart's post-delete hook image, pinned (SC-3). It runs only when the
+# chart is removed.
+hkc_policy_controller_cleanup_image: cgr.dev/chainguard/kubectl
+hkc_policy_controller_cleanup_digest: sha256:a17d07a8b6b3a5926ae8f7ddc7a09380a9b4f5dd00cd7fccee5a8ba388b8a7a5
+# Sigstore's trust root and transparency log (public instance).
+hkc_policy_controller_fqdns:
+  - tuf-repo-cdn.sigstore.dev
+  - rekor.sigstore.dev
+# ClusterImagePolicies: a list of {name, spec}, spec as policy-controller's
+# v1beta1 ClusterImagePolicy defines it (images and authorities: keys or
+# keyless identities). Example in documentation/supply-chain.md. Empty: none.
+hkc_image_signature_policies: []
+
+# SC-5: Trivy Operator scans running workloads and writes
+# VulnerabilityReports; the audit reports the counts, it does not enforce them.
+hkc_trivy_enabled: true
+hkc_trivy_chart_version: "0.39.0"
+hkc_trivy_chart_sha256: 4a0ba2c97dd546fad3d4cd13ebe8139b007876a30904ad50e92b779017bd8aca
+hkc_trivy_chart_url: >-
+  https://github.com/aquasecurity/helm-charts/releases/download/trivy-operator-{{
+  hkc_trivy_chart_version }}/trivy-operator-{{ hkc_trivy_chart_version }}.tgz
+# Images by digest (SC-3): the operator and Trivy for the server and the
+# scan jobs. The digests are of the multi-architecture image indexes.
+hkc_trivy_operator_image_tag: "0.37.0@sha256:4dfe61ed257069e865b695f4bf9b7a03c858507aa14a281358902c7716048a46"
+hkc_trivy_image_tag: "0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+# Scan jobs at the same time. Each may use up to 500 MB of memory.
+hkc_trivy_concurrent_scans: 3
+# Namespaces (or glob patterns) not scanned. Empty: every namespace is.
+hkc_trivy_exclude_namespaces: []
+# Added to the kube-bench exceptions (EVD-4) while these components are on.
+hkc_kube_bench_exceptions_policy_controller:
+  "5.1.6":
+    reason: >-
+      policy-controller's webhook reads policies and pull secrets through the
+      Kubernetes API with its own service account.
+    allowed:
+      - "namespace: cosign-system pod_name: \\S+ service_account: policy-controller-webhook "
+hkc_kube_bench_exceptions_trivy:
+  "5.1.6":
+    reason: >-
+      Trivy Operator watches workloads and writes reports through the
+      Kubernetes API with its own service account. Its server and scan jobs
+      share that account but mount no token; kube-bench counts a pod as
+      compliant only if the account itself says true or false.
+    allowed:
+      - "namespace: trivy-system pod_name: \\S+ service_account: trivy-operator "
+
+# Rancher, the management UI, as an optional add-on; reasons in
+# documentation/rancher.md. Off by default: a large
+# component with its own security history.
+hkc_rancher_enabled: false
+# The DNS name people reach Rancher at, for example rancher.example.org.
+# Required while Rancher is on. Also locks Rancher's server-url.
+hkc_rancher_hostname: ""
+# The certificate Traefik serves for that name, from a vault. Required
+# while Rancher is on. Keys:
+#   cert: PEM, the certificate followed by its intermediate certificates
+#   key: PEM, its private key
+#   ca: PEM, only for a certificate from a private CA
+hkc_rancher_tls: {}
+# Password of Rancher's first administrator, "admin", at least 12
+# characters, from a vault. Required while Rancher is on. Rancher uses it only
+# while it has no users; change it at the first sign-in.
+hkc_rancher_bootstrap_password: ""
+# Networks that may reach Rancher's pages through the ingress. Default:
+# the administration networks. A load balancer in front of the nodes must
+# keep the client's address, or list its own addresses here.
+hkc_rancher_source_cidrs: "{{ hkc_admin_cidrs }}"
+# Rancher replicas: three, or one per node on smaller clusters.
+hkc_rancher_replicas: "{{ [3, hkc_cluster_nodes | length] | min }}"
+# The chart and the images it names, pinned (SC-3, SC-4). The checksum is
+# the digest releases.rancher.com's index lists, checked 2026-12-22; image
+# digests are the multi-architecture indexes on Docker Hub. Change them
+# together with the version.
+hkc_rancher_version: "2.16.0"
+hkc_rancher_chart_sha256: d4d2f0cb4e6bdf1a797dfa416a375830594fa31eea04283a764a9a9ce3c849b7
+hkc_rancher_chart_url: >-
+  https://releases.rancher.com/server-charts/stable/rancher-{{ hkc_rancher_version }}.tgz
+hkc_rancher_image_digest: sha256:ae86dc8a452b95e96cf4c9eddac995d81d4a744212b08740074f9622340dd628
+# The chart's helper images, as "tag@digest".
+# yamllint disable-line rule:line-length
+hkc_rancher_assets_image_tag: "v2.16-20261126T1714Z@sha256:f9921347734bbd46cd118a80f545b2438486767f941d9661d4a6fd49ca4ea750"
+hkc_rancher_shell_image_tag: "v0.9.1@sha256:de7753c4d782269fab13a70c639d78bdcfeae0d8732dac1a4830542d843d2f76"
+hkc_rancher_audit_image_tag: "16.0-23.2@sha256:9d3a6aae794a1dd50feb1a315dfe3054ce43ce12ea154d1fc098930af84128ae"
+# The chart refuses Kubernetes from this minor version on (kubeVersion in its
+# Chart.yaml). Raise it together with hkc_rancher_version.
+hkc_rancher_kube_below: "1.38"
+# Rancher's namespaces on its own cluster and the pod security level
+# each runs at; all are platform namespaces while Rancher is on. Not a
+# setting to tune: it follows what Rancher's pods need, read from its charts.
+hkc_rancher_namespaces:
+  cattle-system: baseline
+  cattle-fleet-system: baseline
+  cattle-fleet-local-system: baseline
+  cattle-turtles-system: restricted
+  cattle-capi-system: restricted
+  cattle-impersonation-system: restricted
+# kube-bench findings published as exceptions while Rancher is on (EVD-4).
+# A first estimate from Rancher's charts and source; to verify against a real
+# run. Anything not matched still fails the audit. Reasons:
+# documentation/the-audit.md.
+hkc_kube_bench_exceptions_rancher:
+  "5.1.3":
+    reason: >-
+      Rancher, Fleet, Turtles and the Cluster API controller manage resources
+      of every kind with wildcard rules; Rancher's built-in administrator and
+      cluster owner roles are wildcards by design.
+    allowed:
+      # yamllint disable-line rule:line-length
+      - "role_name: \\S+ +role_namespace: (cattle-system|cattle-fleet-system|cattle-fleet-local-system|cattle-turtles-system|cattle-capi-system|cattle-impersonation-system|cattle-global-data|fleet-local|fleet-default|local|p-[a-z0-9]+) "
+      # yamllint disable-line rule:line-length
+      - "clusterrole_name: (cattle-globalrole-\\S+|cluster-owner|fleet-controller|fleet-controller-bootstrap|gitjob|helmops|rancher-webhook|rancher-turtles-\\S+|capi-\\S+) "
+  "5.1.6":
+    reason: >-
+      Rancher's own pods use the Kubernetes API with their own service
+      accounts; their pods just do not declare it.
+    allowed:
+      # yamllint disable-line rule:line-length
+      - "namespace: (cattle-system|cattle-fleet-system|cattle-fleet-local-system|cattle-turtles-system|cattle-capi-system) pod_name: \\S+ service_account: (?!default )\\S+ "

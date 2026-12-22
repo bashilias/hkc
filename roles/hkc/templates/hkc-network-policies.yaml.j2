@@ -1,0 +1,105 @@
+# Managed by HKC. Cluster-wide network rules; reasons in
+# documentation/network-traffic.md. RKE2 applies this file once Cilium's
+# resource types exist.
+---
+# NET-2: every pod outside the system namespaces starts with no traffic in or
+# out, except DNS to the cluster's DNS service. Namespaces created later are
+# covered too. Operators allow traffic with ordinary NetworkPolicies; Cilium
+# allows what any policy allows.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-default-deny
+spec:
+  description: "HKC: deny all traffic to and from pods outside the system namespaces, except DNS"
+  endpointSelector:
+    matchExpressions:
+      - key: k8s:io.kubernetes.pod.namespace
+        operator: NotIn
+        values:
+{% for ns in hkc_system_namespaces %}
+          - "{{ ns }}"
+{% endfor %}
+  enableDefaultDeny:
+    ingress: true
+    egress: true
+  ingress:
+    - {}
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+---
+# NET-3: pods in the system namespaces connect only to the cluster: other
+# pods, the nodes and the API server. Nothing there needs the internet; the one
+# exception, CoreDNS asking upstream servers, is the next rule. Pods with host
+# networking (Cilium, the control plane) are not pods to Cilium; the host
+# firewall covers them. Incoming traffic is left to RKE2's own policies.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-system-egress
+spec:
+  description: "HKC: pods in the system namespaces connect only inside the cluster"
+  endpointSelector:
+    matchExpressions:
+      - key: k8s:io.kubernetes.pod.namespace
+        operator: In
+        values:
+{% for ns in hkc_system_namespaces %}
+          - "{{ ns }}"
+{% endfor %}
+  enableDefaultDeny:
+    ingress: false
+    egress: true
+  egress:
+    - toEntities:
+        - cluster
+        - kube-apiserver
+---
+# NET-3: CoreDNS forwards names outside the cluster to the nodes' DNS
+# servers, on port 53 only.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-dns-upstream
+spec:
+  description: "HKC: CoreDNS may ask DNS servers outside the cluster, on port 53 only"
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: kube-system
+      k8s:k8s-app: kube-dns
+  enableDefaultDeny:
+    ingress: false
+    egress: true
+  egress:
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+---
+# NET-4: no pod reaches a cloud provider's metadata service, whatever other
+# policies allow. A deny rule wins over any allow rule. It does not switch
+# pods to default deny on its own.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-deny-metadata
+spec:
+  description: "HKC: no pod reaches a cloud metadata service"
+  endpointSelector: {}
+  enableDefaultDeny:
+    ingress: false
+    egress: false
+  egressDeny:
+    - toCIDR:
+{% for cidr in hkc_net_metadata_cidrs %}
+        - "{{ cidr }}"
+{% endfor %}

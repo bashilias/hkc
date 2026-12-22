@@ -1,0 +1,118 @@
+# Managed by HKC. Sigstore's policy-controller (SC-2); reasons
+# in documentation/supply-chain.md. An ordinary namespace: its pods
+# meet pod security "restricted" and HKC's workload rules.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cosign-system
+---
+# SC-4: the chart is the pinned, checksum-verified file, handed over inline.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: policy-controller
+  namespace: kube-system
+spec:
+  targetNamespace: cosign-system
+  chartContent: {{ hkc_policy_controller_chart.content }}
+  valuesContent: |-
+    webhook:
+      # Two replicas on two nodes keep admission working while one node is
+      # drained; a disruption budget on a single replica would block drains.
+      replicaCount: {{ hkc_policy_controller_replicas }}
+      podDisruptionBudget:
+        enabled: {{ (hkc_policy_controller_replicas | int > 1) | lower }}
+      # WL-1, WL-3: pod security "restricted" and HKC's workload rules. The
+      # chart calls the pod's securityContext "securityContext" and the
+      # container's "podSecurityContext".
+      securityContext:
+        enabled: true
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      podSecurityContext:
+        enabled: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+    # Runs only when the chart is removed. Pinned by digest (SC-3) and made to
+    # pass the workload rules; its registry is not in hkc_image_registries.
+    leasescleanup:
+      image:
+        repository: {{ hkc_policy_controller_cleanup_image }}
+        version: {{ hkc_policy_controller_cleanup_digest }}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+      podSecurityContext:
+        enabled: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+---
+# NET-2: the default deny applies to cosign-system too; these are the
+# connections policy-controller needs.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hkc-policy-controller
+  namespace: cosign-system
+spec:
+  endpointSelector: {}
+  ingress:
+    # The API server calls the admission webhook; the kubelet probes it.
+    # remote-node: an API server on another node reaches the pod from that
+    # node's tunnel address, which Cilium labels remote-node, not
+    # kube-apiserver. Outside the platform namespaces pods cannot use the
+    # host network (pod security): from there come the nodes' own
+    # processes and platform pods only.
+    - fromEntities:
+        - kube-apiserver
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "8443"
+              protocol: TCP
+  egress:
+    - toEntities:
+        - kube-apiserver
+    # DNS through Cilium's DNS proxy, so the host names below can be matched.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    # Signatures live in the image registries; the trust root and the
+    # transparency log at Sigstore.
+    - toFQDNs:
+{% for fqdn in hkc_registry_fqdns + hkc_registry_fqdns_extra + hkc_policy_controller_fqdns %}
+        - {{ 'matchPattern' if '*' in fqdn else 'matchName' }}: "{{ fqdn }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP

@@ -1,0 +1,144 @@
+---
+# EVD-3: which framework requirements each control gives evidence for. The
+# single source of truth for the mapping in the audit report; how it is used,
+# where each reference comes from and its limits: documentation/the-audit.md,
+# section "Framework references". Loaded by tasks/audit.yml only.
+#
+# Every control of documentation/compliance/controls.md is listed, also those
+# with no reference ({}), so a missing control is a mistake that
+# tools/check-frameworks.py finds. A framework left out of a control means no
+# reference for it. All references are quoted strings: "6.10" unquoted would be
+# the number 6.1.
+hkc_frameworks:
+  frameworks:
+    nis2:
+      name: NIS2, Implementing Regulation (EU) 2024/2690, annex
+      # From documentation/compliance/nis2.md (rows HKC or Shared) and the NIS2
+      # citations in documentation/compliance/controls.md, "Asked for by".
+      # Section numbers of the annex.
+    cis:
+      name: CIS Kubernetes Benchmark, kube-bench rke2-cis-1.9
+      # Test numbers as kube-bench's configuration for this benchmark numbers
+      # them. Must equal hkc_kube_bench_benchmark (tools/check-frameworks.py).
+      benchmark: rke2-cis-1.9
+    bsi:
+      name: BSI IT-Grundschutz, Edition 2023
+      # Only requirement numbers documentation/compliance/controls.md already
+      # cites, each assigned to a control after reading the module's text.
+    iso27001:
+      name: ISO/IEC 27001:2022 Annex A (indicative, not a certification statement)
+  controls:
+    # Node and operating system
+    NODE-1: {nis2: ["6.3", "6.6", "6.9"], iso27001: ["A.8.9", "A.8.19"]}
+    NODE-2: {nis2: ["6.3", "6.9"], bsi: ["SYS.1.6.A17", "SYS.1.6.A21"], iso27001: ["A.8.9"]}
+    NODE-3: {nis2: ["6.3"], iso27001: ["A.8.9"]}
+    NODE-4: {nis2: ["6.3"], iso27001: ["A.8.9"]}
+    NODE-5: {nis2: ["6.3"], cis: ["4.2.1", "4.2.2", "4.2.4"], bsi: ["APP.4.4.A3"], iso27001: ["A.8.9"]}
+    NODE-6:
+      nis2: ["6.3"]
+      cis: ["4.1.1", "4.1.2", "4.1.3", "4.1.4", "4.1.5", "4.1.6", "4.1.7", "4.1.8", "4.1.9", "4.1.10"]
+      bsi: ["APP.4.4.A8"]
+      iso27001: ["A.8.9"]
+    NODE-7: {nis2: ["6.3"], cis: ["4.2.12", "4.2.13"], bsi: ["SYS.1.6.A15"], iso27001: ["A.8.9"]}
+    # rke2-cis-1.9 has no kubelet seccomp item; 5.7.2 asks for the default
+    # seccomp profile in pods, which the kubelet's setting gives every pod.
+    NODE-8: {nis2: ["6.3"], cis: ["5.7.2"], bsi: ["SYS.1.6.A21"], iso27001: ["A.8.9"]}
+    NODE-9: {nis2: ["6.3", "6.7"], bsi: ["APP.4.4.A7", "SYS.1.6.A5"], iso27001: ["A.8.9", "A.8.20"]}
+    NODE-10: {nis2: ["6.3", "6.7", "11.3", "11.4"], bsi: ["SYS.1.6.A5"], iso27001: ["A.8.5", "A.8.9"]}
+    NODE-11: {nis2: ["3.2", "6.3"], iso27001: ["A.8.17"]}
+    NODE-12: {nis2: ["6.3", "6.7"], iso27001: ["A.8.9"]}
+    NODE-13: {nis2: ["6.3", "9"], bsi: ["APP.4.4.A20"], iso27001: ["A.8.24"]}
+    # Control plane
+    CP-1: {nis2: ["6.3"], iso27001: ["A.8.9"]}
+    CP-2: {nis2: ["6.3"], cis: ["1.2.1"], bsi: ["APP.4.4.A3"], iso27001: ["A.8.5", "A.8.9"]}
+    CP-3: {nis2: ["6.3"], cis: ["1.2.6", "1.2.7", "1.2.8"], bsi: ["APP.4.4.A3"], iso27001: ["A.5.15", "A.8.9"]}
+    # Not 1.2.9 (EventRateLimit) or 1.2.11 (AlwaysPullImages): HKC records a
+    # decision for them instead of turning them on, so it has no evidence.
+    CP-4: {nis2: ["6.3"], cis: ["1.2.14"], iso27001: ["A.8.9"]}
+    CP-5: {nis2: ["6.3", "6.7", "9"], cis: ["1.2.29", "4.2.12"], iso27001: ["A.8.24"]}
+    CP-6: {nis2: ["6.3", "6.7", "6.8", "11.4"], bsi: ["APP.4.4.A7", "SYS.1.6.A5"], iso27001: ["A.8.20", "A.8.22"]}
+    CP-7: {nis2: ["6.3", "9"], cis: ["1.1.19", "1.1.21", "4.2.10"], iso27001: ["A.8.24"]}
+    CP-8: {nis2: ["6.3"], cis: ["1.3.2", "1.3.7", "1.4.1", "1.4.2"], iso27001: ["A.8.9"]}
+    CP-9:
+      nis2: ["6.3"]
+      cis: ["1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6", "1.1.7", "1.1.8", "1.1.9", "1.1.10",
+            "1.1.13", "1.1.14", "1.1.15", "1.1.16", "1.1.17", "1.1.18"]
+      bsi: ["APP.4.4.A8"]
+      iso27001: ["A.8.9"]
+    # FIPS is a published exception (decision 2): no evidence for anything.
+    CP-10: {}
+    # Datastore and secrets
+    SEC-1: {nis2: ["9"], cis: ["2.1", "2.2", "2.3", "2.4", "2.5", "2.6", "2.7"], iso27001: ["A.8.24"]}
+    SEC-2: {nis2: ["6.8"], iso27001: ["A.8.22"]}
+    SEC-3: {nis2: ["9"], cis: ["1.2.27", "1.2.28"], bsi: ["SYS.1.6.A8"], iso27001: ["A.8.24"]}
+    SEC-4: {nis2: ["9"], iso27001: ["A.8.24"]}
+    SEC-5: {cis: ["1.1.11", "1.1.12"], iso27001: ["A.8.3"]}
+    SEC-6: {cis: ["5.1.2"], bsi: ["SYS.1.6.A8"], iso27001: ["A.8.3"]}
+    SEC-7: {cis: ["5.4.1"]}
+    SEC-8: {nis2: ["9"], bsi: ["APP.4.4.A20"], iso27001: ["A.8.24"]}
+    # Identity and access
+    IAM-1:
+      {nis2: ["11.5", "11.6"], cis: ["3.1.1", "3.1.2", "3.1.3"], bsi: ["APP.4.4.A3"], iso27001: ["A.5.16", "A.8.5"]}
+    IAM-2: {nis2: ["11.3", "11.7"], iso27001: ["A.8.5"]}
+    IAM-3: {nis2: ["11.3"], cis: ["5.1.7"], bsi: ["APP.4.4.A3"], iso27001: ["A.8.2"]}
+    IAM-4: {nis2: ["11.2", "11.3"], cis: ["5.1.1"], bsi: ["APP.4.4.A3"], iso27001: ["A.8.2"]}
+    IAM-5: {nis2: ["11.2"], cis: ["5.1.3", "5.1.4", "5.1.8"], bsi: ["APP.4.4.A3"], iso27001: ["A.5.15"]}
+    IAM-6: {cis: ["5.1.5", "5.1.6"], bsi: ["APP.4.4.A9"]}
+    IAM-7: {nis2: ["11.6"], iso27001: ["A.5.17"]}
+    IAM-8: {nis2: ["11.2", "12.4"], iso27001: ["A.5.18"]}
+    # Workloads
+    WL-1:
+      nis2: ["6.9"]
+      cis: ["5.2.1", "5.2.2", "5.2.3", "5.2.4", "5.2.5", "5.2.6", "5.2.7", "5.2.8", "5.2.9", "5.2.10",
+            "5.2.11", "5.2.12", "5.2.13"]
+      bsi: ["SYS.1.6.A17"]
+    WL-2: {bsi: ["SYS.1.6.A17"]}
+    WL-3: {bsi: ["SYS.1.6.A23"]}
+    WL-4: {bsi: ["SYS.1.6.A15"], iso27001: ["A.8.6"]}
+    WL-5: {cis: ["5.7.4"]}
+    WL-6: {bsi: ["SYS.1.6.A17"]}
+    # Network
+    NET-1: {nis2: ["6.8"], cis: ["5.3.1"], iso27001: ["A.8.20"]}
+    NET-2: {nis2: ["6.8"], cis: ["5.3.2"], bsi: ["APP.4.4.A7", "APP.4.4.A18"], iso27001: ["A.8.22"]}
+    NET-3: {nis2: ["6.8"], bsi: ["APP.4.4.A7"], iso27001: ["A.8.22"]}
+    NET-4: {nis2: ["6.8"]}
+    NET-5: {nis2: ["6.7", "9"], iso27001: ["A.8.24"]}
+    NET-6: {nis2: ["6.7", "9"], iso27001: ["A.8.24"]}
+    NET-7: {nis2: ["6.8"], cis: ["1.2.3"], bsi: ["APP.4.4.A7"]}
+    NET-8: {nis2: ["6.5"], bsi: ["APP.4.4.A7"], iso27001: ["A.8.22"]}
+    NET-9: {nis2: ["6.7", "11.4"], iso27001: ["A.8.5"]}
+    # Supply chain
+    SC-1: {nis2: ["5.1", "6.9"], cis: ["5.5.1"], bsi: ["SYS.1.6.A6"], iso27001: ["A.8.19"]}
+    SC-2: {nis2: ["5.1", "6.9"], bsi: ["SYS.1.6.A12"], iso27001: ["A.8.19"]}
+    SC-3: {nis2: ["5.1"], bsi: ["SYS.1.6.A6"]}
+    SC-4: {nis2: ["5.1", "6.2", "6.6"], iso27001: ["A.8.19"]}
+    SC-5: {nis2: ["6.10"], iso27001: ["A.8.8"]}
+    SC-6: {nis2: ["5.2", "12.4"]}
+    SC-7: {nis2: ["6.10"]}
+    # Logging and detection
+    LOG-1: {nis2: ["3.2"], cis: ["1.2.16", "3.2.1", "3.2.2"], iso27001: ["A.8.15"]}
+    LOG-2: {nis2: ["3.2"], cis: ["1.2.17", "1.2.18", "1.2.19"], iso27001: ["A.8.15"]}
+    LOG-3: {nis2: ["3.2"], bsi: ["SYS.1.6.A7"], iso27001: ["A.8.15"]}
+    LOG-4: {nis2: ["3.2"], iso27001: ["A.8.15"]}
+    LOG-5: {nis2: ["3.2"], bsi: ["SYS.1.6.A24"], iso27001: ["A.8.16"]}
+    LOG-6: {nis2: ["3.2"], bsi: ["SYS.1.6.A24"], iso27001: ["A.8.16"]}
+    # Backup and recovery
+    DR-1: {nis2: ["4.2"], bsi: ["APP.4.4.A5"], iso27001: ["A.8.13"]}
+    DR-2: {nis2: ["4.2"], bsi: ["APP.4.4.A5"], iso27001: ["A.8.13"]}
+    DR-3: {nis2: ["4.2"], bsi: ["APP.4.4.A5"], iso27001: ["A.8.13"]}
+    DR-4: {nis2: ["4.2", "6.5"], iso27001: ["A.8.13"]}
+    DR-5: {nis2: ["4.2", "6.3"], bsi: ["APP.4.4.A5"]}
+    DR-6: {nis2: ["4.2"], bsi: ["APP.4.4.A19"], iso27001: ["A.8.14"]}
+    # Updates
+    UPD-1: {nis2: ["6.6"]}
+    UPD-2: {nis2: ["6.6"], iso27001: ["A.8.8"]}
+    UPD-3: {nis2: ["6.4", "6.6"], iso27001: ["A.8.32"]}
+    UPD-4: {nis2: ["6.6"]}
+    UPD-5: {}
+    # Evidence
+    EVD-1: {nis2: ["2.2", "6.3", "6.5", "7"], bsi: ["APP.4.4.A13"], iso27001: ["A.5.36"]}
+    EVD-2: {nis2: ["2.2", "7"], bsi: ["APP.4.4.A13"], iso27001: ["A.5.36"]}
+    EVD-3: {}
+    EVD-4: {}
+    EVD-5: {nis2: ["7"], bsi: ["APP.4.4.A13"], iso27001: ["A.5.36"]}
+    EVD-6: {}

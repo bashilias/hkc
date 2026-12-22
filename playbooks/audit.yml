@@ -1,0 +1,13 @@
+---
+# Audits the cluster and writes one report per node
+# (documentation/the-audit.md). Agents get the node checks; servers also the
+# control plane and cluster checks.
+- name: Audit the HKC cluster
+  hosts: hkc_servers:hkc_agents
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Audit
+      ansible.builtin.include_role:
+        name: bashilias.hkc.hkc
+        tasks_from: audit.yml

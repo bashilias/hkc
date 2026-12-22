@@ -1,0 +1,239 @@
+---
+# The audit (documentation/the-audit.md). Reads the node and changes nothing on
+# it except its own working folder.
+
+- name: Create the audit folder
+  ansible.builtin.file:
+    path: /var/lib/hkc/audit/kube-bench
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Install HKC's checks
+  ansible.builtin.template:
+    src: hkc-checks.sh.j2
+    dest: /var/lib/hkc/audit/hkc-checks.sh
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Run HKC's checks
+  ansible.builtin.command: /var/lib/hkc/audit/hkc-checks.sh --json
+  register: hkc_audit_checks
+  changed_when: false
+  failed_when: hkc_audit_checks.stdout | length == 0
+
+# SC-4: pinned version and checksum. kube-bench publishes no signatures.
+- name: Download kube-bench
+  ansible.builtin.get_url:
+    url: "{{ hkc_kube_bench_url }}"
+    dest: /var/lib/hkc/audit/kube-bench.tar.gz
+    checksum: "sha256:{{ hkc_kube_bench_sha256 }}"
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Unpack kube-bench
+  ansible.builtin.unarchive:
+    src: /var/lib/hkc/audit/kube-bench.tar.gz
+    dest: /var/lib/hkc/audit/kube-bench
+    remote_src: true
+    creates: /var/lib/hkc/audit/kube-bench/kube-bench-{{ hkc_kube_bench_version }}
+
+- name: Mark the unpacked kube-bench version
+  ansible.builtin.copy:
+    dest: /var/lib/hkc/audit/kube-bench/kube-bench-{{ hkc_kube_bench_version }}
+    content: "{{ hkc_kube_bench_sha256 }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+
+# Agents run no control plane: only the benchmark's node section applies.
+- name: Run kube-bench
+  ansible.builtin.command:
+    argv: "{{ hkc_audit_kube_bench_argv + (['--targets', 'node'] if hkc_rke2_node_role == 'agent' else []) }}"
+    chdir: /var/lib/hkc/audit/kube-bench
+  vars:
+    hkc_audit_kube_bench_argv:
+      - ./kube-bench
+      - run
+      - --config-dir
+      - cfg
+      - --config
+      - cfg/config.yaml
+      - --benchmark
+      - "{{ hkc_kube_bench_benchmark }}"
+      - --json
+  # The policy checks (section 5) call kubectl; without it they fail for the
+  # wrong reason.
+  environment:
+    PATH: "/var/lib/rancher/rke2/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    KUBECONFIG: "{{ hkc_rke2_kubeconfig }}"
+  register: hkc_audit_kube_bench
+  changed_when: false
+
+- name: Install the kube-bench summary script
+  ansible.builtin.copy:
+    src: kube-bench-summary.py
+    dest: /var/lib/hkc/audit/kube-bench-summary.py
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Compare kube-bench's failures with the published exceptions
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - /var/lib/hkc/audit/kube-bench-summary.py
+      - "{{ hkc_kube_bench_exceptions | to_json }}"
+      - "{{ (hkc_kube_bench_exceptions_longhorn if hkc_longhorn_enabled else {}) | to_json }}"
+      - "{{ (hkc_kube_bench_exceptions_policy_controller if hkc_policy_controller_enabled else {}) | to_json }}"
+      - "{{ (hkc_kube_bench_exceptions_trivy if hkc_trivy_enabled else {}) | to_json }}"
+      - "{{ (hkc_kube_bench_exceptions_rancher if hkc_rancher_enabled else {}) | to_json }}"
+    stdin: "{{ hkc_audit_kube_bench.stdout }}"
+  register: hkc_audit_kube_bench_summary
+  changed_when: false
+
+# EVD-3: framework references per check and a summary per framework
+# (documentation/the-audit.md, "Framework references").
+- name: Load the framework mapping
+  ansible.builtin.include_vars:
+    file: frameworks.yml
+
+- name: Install the framework mapping script
+  ansible.builtin.copy:
+    src: frameworks-summary.py
+    dest: /var/lib/hkc/audit/frameworks-summary.py
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Map the checks to the frameworks
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - /var/lib/hkc/audit/frameworks-summary.py
+      - "{{ hkc_frameworks | to_json }}"
+    stdin: "{{ hkc_audit_checks.stdout }}"
+  register: hkc_audit_frameworks
+  changed_when: false
+
+# UPD-5: what the checks ran against, so a reader can tell whether the
+# benchmark matches the Kubernetes version.
+- name: Read the versions the audit ran against
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      . /etc/os-release
+      printf '{"rke2": "%s", "kubernetes": "%s", "os": "%s", "kernel": "%s"}\n' \
+        "$(rpm -q --queryformat '%{VERSION}-%{RELEASE}' rke2-common)" \
+        "$(/var/lib/rancher/rke2/bin/kubelet --version | awk '{print $2}')" \
+        "$PRETTY_NAME" "$(uname -r)"
+    executable: /bin/bash
+  register: hkc_audit_versions
+  changed_when: false
+
+- name: Combine the results
+  ansible.builtin.set_fact:
+    hkc_audit_report: "{{ hkc_audit_own | combine(hkc_audit_mapped, hkc_audit_extra) }}"
+  vars:
+    hkc_audit_own: "{{ hkc_audit_checks.stdout | from_json }}"
+    # EVD-3: the checks with their framework references and "frameworks".
+    hkc_audit_mapped: "{{ hkc_audit_frameworks.stdout | from_json }}"
+    hkc_audit_kb: "{{ hkc_audit_kube_bench_summary.stdout | from_json }}"
+    hkc_audit_failed: >-
+      {{ hkc_audit_own.result == 'fail' or (hkc_audit_enforce_kube_bench and hkc_audit_kb.unexplained | length > 0) }}
+    hkc_audit_extra:
+      time: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      hkc_version: "{{ hkc_version }}"
+      versions: "{{ hkc_audit_versions.stdout | from_json }}"
+      kube_bench:
+        benchmark: "{{ hkc_kube_bench_benchmark }}"
+        version: "{{ hkc_kube_bench_version }}"
+        enforced: "{{ hkc_audit_enforce_kube_bench }}"
+        pass: "{{ hkc_audit_kb.pass }}"
+        fail: "{{ hkc_audit_kb.fail }}"
+        warn: "{{ hkc_audit_kb.warn }}"
+        info: "{{ hkc_audit_kb.info }}"
+        failed: "{{ hkc_audit_kb.failed }}"
+        excepted: "{{ hkc_audit_kb.excepted }}"
+        unexplained: "{{ hkc_audit_kb.unexplained }}"
+      result: "{{ 'fail' if hkc_audit_failed | bool else 'pass' }}"
+
+# SC-5: Trivy Operator's findings, counted per namespace and severity.
+# Reported only: findings never fail the audit.
+- name: Install the vulnerability summary script
+  ansible.builtin.copy:
+    src: vulnerability-summary.py
+    dest: /var/lib/hkc/audit/vulnerability-summary.py
+    owner: root
+    group: root
+    mode: "0600"
+  when: hkc_trivy_enabled and hkc_rke2_node_role == 'server'
+
+- name: Count the vulnerability findings
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail &&
+      {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }}
+      get vulnerabilityreports.aquasecurity.github.io --all-namespaces -o json
+      | python3 -I /var/lib/hkc/audit/vulnerability-summary.py
+    executable: /bin/bash
+  register: hkc_audit_vulnerabilities
+  changed_when: false
+  failed_when: false
+  when: hkc_trivy_enabled and hkc_rke2_node_role == 'server'
+
+- name: Add the findings to the report
+  ansible.builtin.set_fact:
+    hkc_audit_report: "{{ hkc_audit_report | combine({'vulnerabilities': hkc_audit_vuln}) }}"
+  vars:
+    hkc_audit_vuln_off:
+      enforced: false
+      result: operator
+      evidence: "Trivy Operator is off (hkc_trivy_enabled)"
+    hkc_audit_vuln_error:
+      scanner: "trivy-operator chart {{ hkc_trivy_chart_version }}"
+      enforced: false
+      result: error
+      evidence: "{{ hkc_audit_vulnerabilities.stderr | default('') }}"
+    hkc_audit_vuln_ok:
+      scanner: "trivy-operator chart {{ hkc_trivy_chart_version }}"
+      enforced: false
+      result: reported
+    hkc_audit_vuln: >-
+      {{ hkc_audit_vuln_off if not hkc_trivy_enabled
+         else (hkc_audit_vuln_ok | combine(hkc_audit_vulnerabilities.stdout | from_json))
+         if hkc_audit_vulnerabilities.rc == 0 else hkc_audit_vuln_error }}
+  when: hkc_rke2_node_role == 'server'
+
+- name: Create the report folder
+  ansible.builtin.file:
+    path: "{{ hkc_audit_report_dir }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Write the report
+  ansible.builtin.copy:
+    dest: "{{ hkc_audit_report_dir }}/{{ inventory_hostname }}.json"
+    content: "{{ hkc_audit_report | to_nice_json }}\n"
+    mode: "0600"
+  delegate_to: localhost
+  become: false
+
+- name: Fail if a control is not met
+  ansible.builtin.assert:
+    that: hkc_audit_report.result == 'pass'
+    fail_msg: >-
+      HKC checks failed: {{ hkc_audit_report.checks | selectattr('result', 'equalto', 'fail')
+                 | map(attribute='name') | join(', ') or 'none' }}.
+      kube-bench tests failed outside the published exceptions:
+      {{ hkc_audit_report.kube_bench.unexplained | join(', ') or 'none' }}.
+      Report: {{ hkc_audit_report_dir }}/{{ inventory_hostname }}.json
+    success_msg: "All checks pass. Report: {{ hkc_audit_report_dir }}/{{ inventory_hostname }}.json"

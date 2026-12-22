@@ -1,0 +1,17 @@
+# Managed by HKC. Nightly backups of every volume (DR-3); reasons in
+# documentation/backup-and-restore.md. A separate file because the RecurringJob
+# type exists only once Longhorn's chart is installed.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: hkc-backup
+  namespace: longhorn-system
+spec:
+  name: hkc-backup
+  task: backup
+  cron: "{{ hkc_longhorn_backup_schedule }}"
+  retain: {{ hkc_longhorn_backup_retain }}
+  concurrency: 2
+  # The default group covers every volume without a job of its own.
+  groups:
+    - default

@@ -1,0 +1,11 @@
+# Managed by HKC. Image signature policies from hkc_image_signature_policies
+# (SC-2); reasons in documentation/supply-chain.md. They
+# apply only in namespaces labelled policy.sigstore.dev/include=true.
+{% for policy in hkc_image_signature_policies %}
+---
+apiVersion: policy.sigstore.dev/v1beta1
+kind: ClusterImagePolicy
+metadata:
+  name: {{ policy.name }}
+spec: {{ policy.spec | to_json }}
+{% endfor %}

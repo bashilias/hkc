@@ -1,0 +1,45 @@
+{# Fluent Bit's output section (LOG-3, LOG-4); reasons in
+   documentation/logging.md. Stored in the Secret hkc-log-destination, because
+   header values may be credentials. Lines starting with # at the start of a
+   line are comments for Fluent Bit. #}
+{% set d = hkc_log_destination %}
+# Managed by HKC (documentation/logging.md).
+[OUTPUT]
+    Match *
+{% if d.type == 'syslog' %}
+    Name syslog
+    Mode tls
+    Syslog_Format rfc5424
+    Syslog_Framing octet_counting
+    Syslog_Maxsize {{ hkc_log_syslog_max_size }}
+    Syslog_Message_Key message
+    Syslog_Hostname_Key hkc_node
+    Syslog_Appname_Key hkc_app
+    Syslog_SD_Key kubernetes
+{% else %}
+    Name opentelemetry
+    Logs_Uri {{ d.uri | default('/v1/logs') }}
+    Logs_Body_Key message
+    Logs_Body_Key_Attributes true
+{% for h in d.headers | default({}) | dict2items %}
+    Header {{ h.key }} {{ h.value }}
+{% endfor %}
+{% endif %}
+    Host {{ d.host }}
+    Port {{ d.port }}
+    tls On
+    tls.verify On
+    tls.verify_hostname On
+    tls.min_version TLSv1.2
+{% if d.server_name | default('') | length > 0 %}
+    tls.vhost {{ d.server_name }}
+{% endif %}
+{% if d.ca | default('') | length > 0 %}
+    tls.ca_file /fluent-bit/destination/ca.crt
+{% endif %}
+{% if d.client_cert | default('') | length > 0 %}
+    tls.crt_file /fluent-bit/destination/tls.crt
+    tls.key_file /fluent-bit/destination/tls.key
+{% endif %}
+    Retry_Limit no_limits
+    storage.total_limit_size {{ hkc_log_buffer_limit }}

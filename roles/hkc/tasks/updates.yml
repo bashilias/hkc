@@ -1,0 +1,66 @@
+---
+# Unattended operating system updates with coordinated reboots (UPD-2).
+# Reasons in documentation/updates-and-upgrades.md.
+
+# Leap Micro installs updates into a new snapshot every day. With the kured
+# method it marks the node as needing a reboot instead of rebooting it.
+- name: Hand reboots after updates to kured
+  ansible.builtin.lineinfile:
+    path: /etc/transactional-update.conf
+    regexp: '^REBOOT_METHOD='
+    line: REBOOT_METHOD=kured
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Keep the daily update timer on
+  ansible.builtin.systemd_service:
+    name: transactional-update.timer
+    enabled: true
+    state: started
+
+# rebootmgr would reboot nodes on its own schedule, several at once.
+- name: Turn off Leap Micro's own reboot manager
+  ansible.builtin.systemd_service:
+    name: rebootmgr.service
+    enabled: false
+    state: stopped
+
+- name: Install kured
+  when: hkc_rke2_node_role == 'server'
+  block:
+    - name: Create the chart folder
+      ansible.builtin.file:
+        path: /var/lib/hkc/charts
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Download kured's chart
+      ansible.builtin.get_url:
+        url: "{{ hkc_kured_chart_url }}"
+        dest: "/var/lib/hkc/charts/kured-{{ hkc_kured_chart_version }}.tgz"
+        checksum: "sha256:{{ hkc_kured_chart_sha256 }}"
+        owner: root
+        group: root
+        mode: "0600"
+        timeout: 60
+      register: hkc_kured_download
+      until: hkc_kured_download is succeeded
+      retries: 4
+      delay: 15
+
+    - name: Read kured's chart
+      ansible.builtin.slurp:
+        src: "/var/lib/hkc/charts/kured-{{ hkc_kured_chart_version }}.tgz"
+      register: hkc_kured_chart
+
+    - name: Configure kured
+      ansible.builtin.template:
+        src: hkc-kured.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-kured.yaml
+        owner: root
+        group: root
+        mode: "0600"

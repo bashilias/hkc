@@ -1,0 +1,158 @@
+# Managed by HKC. Trivy Operator (SC-5); reasons in
+# documentation/supply-chain.md. An ordinary namespace: the operator,
+# the Trivy server and the scan jobs meet pod security "restricted" and HKC's
+# workload rules.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: trivy-system
+---
+# SC-4: the chart is the pinned, checksum-verified file, handed over inline.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: trivy-operator
+  namespace: kube-system
+spec:
+  targetNamespace: trivy-system
+  chartContent: {{ hkc_trivy_chart.content }}
+  valuesContent: |-
+    excludeNamespaces: {{ hkc_trivy_exclude_namespaces | join(',') | to_json }}
+    operator:
+      scanJobsConcurrentLimit: {{ hkc_trivy_concurrent_scans }}
+      # SC-5 asks for vulnerabilities in running images; the other scanners
+      # are off. The infrastructure scanner would need host folders mounted.
+      vulnerabilityScannerEnabled: true
+      exposedSecretScannerEnabled: false
+      sbomGenerationEnabled: false
+      configAuditScannerEnabled: false
+      rbacAssessmentScannerEnabled: false
+      infraAssessmentScannerEnabled: false
+      clusterComplianceEnabled: false
+      # One Trivy server keeps the vulnerability database and the scan jobs
+      # ask it, instead of every scan job downloading the database.
+      builtInTrivyServer: true
+      # Otherwise the operator may read and write every Secret in the
+      # cluster, to use workloads' image pull secrets (SEC-6).
+      accessGlobalSecretsAndServiceAccount: false
+    image:
+      tag: "{{ hkc_trivy_operator_image_tag }}"
+    # WL-1, WL-3, WL-4: the operator's pod.
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      seccompProfile:
+        type: RuntimeDefault
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    trivy:
+      image:
+        tag: "{{ hkc_trivy_image_tag }}"
+      # The database is a cache that can be downloaded again: no volume.
+      storageClassEnabled: false
+      server:
+        podSecurityContext:
+          runAsNonRoot: true
+          runAsUser: 65534
+          runAsGroup: 65534
+          fsGroup: 65534
+          seccompProfile:
+            type: RuntimeDefault
+        securityContext:
+          privileged: false
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+    trivyOperator:
+      # The scan jobs' pods.
+      scanJobPodTemplatePodSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      scanJobPodTemplateContainerSecurityContext:
+        privileged: false
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+---
+# NET-2: the default deny applies to trivy-system too; these are the
+# connections the operator, the server and the scan jobs need.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hkc-trivy
+  namespace: trivy-system
+spec:
+  endpointSelector: {}
+  ingress:
+    # The operator and the scan jobs ask the Trivy server.
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: trivy-system
+      toPorts:
+        - ports:
+            - port: "4954"
+              protocol: TCP
+    # The kubelet's health probes.
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "4954"
+              protocol: TCP
+            - port: "9090"
+              protocol: TCP
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: trivy-system
+      toPorts:
+        - ports:
+            - port: "4954"
+              protocol: TCP
+    # DNS through Cilium's DNS proxy, so the host names below can be matched.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
+    # The scan jobs fetch the images they scan; the server fetches the
+    # vulnerability database from mirror.gcr.io.
+    - toFQDNs:
+{% for fqdn in hkc_registry_fqdns + hkc_registry_fqdns_extra %}
+        - {{ 'matchPattern' if '*' in fqdn else 'matchName' }}: "{{ fqdn }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# Only the operator talks to the Kubernetes API; the server and the scan jobs
+# mount no token.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hkc-trivy-operator
+  namespace: trivy-system
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: trivy-operator
+  egress:
+    - toEntities:
+        - kube-apiserver

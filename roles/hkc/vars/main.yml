@@ -1,0 +1,9 @@
+---
+# Derived from the inventory; not settings. Hosts in
+# hkc_servers run the control plane and etcd, hosts in hkc_agents only
+# workloads. The first server starts the cluster; the others join it.
+hkc_rke2_node_role: "{{ 'server' if inventory_hostname in groups['hkc_servers'] else 'agent' }}"
+hkc_rke2_first_server: "{{ groups['hkc_servers'] | first }}"
+hkc_rke2_is_first_server: "{{ inventory_hostname == (groups['hkc_servers'] | first) }}"
+hkc_rke2_service: "rke2-{{ hkc_rke2_node_role }}"
+hkc_cluster_nodes: "{{ groups['hkc_servers'] + groups.get('hkc_agents', []) }}"

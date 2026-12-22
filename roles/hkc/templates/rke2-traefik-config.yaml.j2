@@ -1,0 +1,22 @@
+# Managed by HKC. Settings for RKE2's Traefik chart; reasons in
+# documentation/network-traffic.md.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: rke2-traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    ports:
+      web:
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+    tlsOptions:
+      default:
+        minVersion: VersionTLS12
+    api:
+      dashboard: false

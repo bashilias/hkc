@@ -1,0 +1,145 @@
+---
+# UPD-3: a new hkc_rke2_minor upgrades RKE2 on this node.
+# Included from rke2.yml when RKE2 is installed and its minor version is
+# older than hkc_rke2_minor; rke2.yml has already checked the step and that
+# the new version is published. site.yml runs one node at a time, servers first,
+# which is the order RKE2 documents. Patch releases within a minor version
+# arrive with Leap Micro's nightly update instead
+# (documentation/updates-and-upgrades.md). Reasons for every step in
+# documentation/updates-and-upgrades.md.
+
+- name: Read the node's name for the upgrade
+  ansible.builtin.command: uname -n
+  register: hkc_upgrade_node
+  changed_when: false
+
+# Never two nodes out at once: not when another upgrade or a kured reboot
+# has one cordoned and not when one is down.
+- name: Check that every other node is in service
+  ansible.builtin.shell:
+    cmd: >-
+      set -o pipefail &&
+      {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} get nodes
+      -o jsonpath={{ hkc_upgrade_nodes_jsonpath | quote }}
+      | awk -v me={{ hkc_upgrade_node.stdout | quote }} '$1 != me && ($2 == "true" || $NF != "True") {print $1}'
+    executable: /bin/bash
+  vars:
+    # One line per node: name, "true" when cordoned, Ready status.
+    hkc_upgrade_nodes_jsonpath: >-
+      {range .items[*]}{.metadata.name}{" "}{.spec.unschedulable}{" "}
+      {.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_upgrade_others
+  changed_when: false
+  failed_when: hkc_upgrade_others.rc != 0 or hkc_upgrade_others.stdout | length > 0
+  when: hkc_cluster_nodes | length > 1
+
+# The label lets a later run find and uncordon a node this upgrade left
+# cordoned (rke2.yml, "Finish an upgrade that stopped halfway").
+- name: Mark the node as cordoned by the upgrade
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - label
+      - --overwrite
+      - node
+      - "{{ hkc_upgrade_node.stdout }}"
+      - hkc/upgrade-cordoned=true
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  changed_when: true
+  when: hkc_cluster_nodes | length > 1
+
+# One node: nowhere to move the pods to, so the reboot alone takes them down.
+- name: Drain the node
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - drain
+      - "{{ hkc_upgrade_node.stdout }}"
+      - --ignore-daemonsets
+      - --delete-emptydir-data
+      - --timeout={{ hkc_upgrade_drain_timeout }}
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  changed_when: true
+  when: hkc_cluster_nodes | length > 1
+
+# Same check as the first install (rke2.yml): transactional-update exits 0
+# even when the command inside the snapshot fails.
+- name: Upgrade RKE2's packages in a new snapshot
+  ansible.builtin.command:
+    argv:
+      - bash
+      - -c
+      - 'out=$("$@" 2>&1); printf "%s\n" "$out"; grep -qx HKC-PACKAGES-INSTALLED <<<"$out"'
+      - hkc-upgrade
+      - transactional-update
+      - --non-interactive
+      - run
+      - bash
+      - -c
+      - >-
+        rpm --import /etc/rancher/hkc/rancher-rpm.asc &&
+        zypper --non-interactive update "$@" &&
+        echo HKC-PACKAGES-INSTALLED
+      - hkc
+      - rke2-common
+      - rke2-selinux
+      - "{{ hkc_rke2_service }}"
+  register: hkc_upgrade_install
+  until: hkc_upgrade_install.rc == 0
+  retries: 2
+  delay: 30
+  changed_when: true
+
+- name: Reboot into the upgraded snapshot
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+
+- name: Wait until RKE2 is up after the upgrade
+  ansible.builtin.systemd_service:
+    name: "{{ hkc_rke2_service }}"
+  register: hkc_upgrade_active
+  until: hkc_upgrade_active.status.ActiveState == "active"
+  retries: 60
+  delay: 15
+
+- name: Wait until the node is ready after the upgrade
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - wait
+      - --for=condition=Ready
+      - node/{{ hkc_upgrade_node.stdout }}
+      - --timeout=30s
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_upgrade_ready
+  until: hkc_upgrade_ready.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+
+- name: Check the node runs the new version
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - get
+      - node
+      - "{{ hkc_upgrade_node.stdout }}"
+      - -o
+      - jsonpath={.status.nodeInfo.kubeletVersion}
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_upgrade_kubelet
+  changed_when: false
+  failed_when: not hkc_upgrade_kubelet.stdout.startswith('v' ~ hkc_rke2_minor ~ '.')
+
+- name: Put the node back into service
+  ansible.builtin.include_tasks: upgrade-finish.yml
+  when: hkc_cluster_nodes | length > 1

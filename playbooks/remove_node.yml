@@ -1,0 +1,16 @@
+---
+# Takes one node out of the cluster: drains it, stops RKE2 on it and
+# deletes it from Kubernetes (and from etcd, for a server). Runs on the first
+# server. Usage:
+#   ansible-playbook -i inventory.ini bashilias.hkc.remove_node -e hkc_remove_node=<inventory name>
+# A machine that is already gone: add -e hkc_remove_node_unreachable=true
+# -e hkc_remove_node_name=<its name in Kubernetes>.
+- name: Remove a node from the cluster
+  hosts: hkc_servers[0]
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Remove the node
+      ansible.builtin.include_role:
+        name: bashilias.hkc.hkc
+        tasks_from: remove-node.yml

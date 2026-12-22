@@ -1,0 +1,173 @@
+---
+# The log sender (LOG-3, LOG-4). Reasons for every
+# setting in documentation/logging.md.
+
+- name: Check the log destination
+  ansible.builtin.assert:
+    that:
+      - hkc_log_destination.type | default('') in ['syslog', 'otlp']
+      - hkc_log_destination.host | default('') | length > 0
+      - hkc_log_destination.port | default(0) | int > 0
+      - hkc_log_destination.cidrs | default([]) | length > 0
+      - (hkc_log_destination.client_cert | default('') | length > 0) ==
+        (hkc_log_destination.client_key | default('') | length > 0)
+      - hkc_log_destination.type == 'otlp' or hkc_log_destination.headers is not defined
+      - hkc_log_destination.headers | default({}) | dict2items | map(attribute='key')
+        | reject('match', '^[A-Za-z0-9-]+$') | list | length == 0
+      - hkc_log_destination.headers | default({}) | dict2items | map(attribute='value')
+        | select('search', '[\\r\\n]') | list | length == 0
+    fail_msg: >-
+      hkc_log_destination needs type (syslog or otlp), host, port and cidrs;
+      client_cert and client_key go together; headers only with otlp, with
+      names of letters, digits and dashes. See roles/hkc/defaults/main.yml.
+    quiet: true
+  when: hkc_log_destination | length > 0
+
+- name: Install the log sender
+  when: hkc_log_destination | length > 0
+  vars:
+    # Fluent Bit's output section, the CA, the client certificate and key:
+    # files for Fluent Bit from a Secret, never in a file on the node's disk
+    # or in an environment variable (SEC-7).
+    hkc_log_secret_data: "{{ hkc_log_secret_base | combine(hkc_log_secret_tls) }}"
+    hkc_log_secret_base:
+      output.conf: "{{ lookup('ansible.builtin.template', 'hkc-logging-output.conf.j2') }}"
+      ca.crt: "{{ hkc_log_destination.ca | default('') }}"
+    hkc_log_secret_tls: >-
+      {{ {'tls.crt': hkc_log_destination.client_cert, 'tls.key': hkc_log_destination.client_key}
+         if hkc_log_destination.client_cert | default('') | length > 0 else {} }}
+  block:
+    - name: Create the chart folder
+      ansible.builtin.file:
+        path: /var/lib/hkc/charts
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: hkc_rke2_node_role == 'server'
+
+    # The disk buffer and read positions. Root only: it holds copies of the
+    # audit log.
+    - name: Create the log sender's folder
+      ansible.builtin.file:
+        path: /var/lib/hkc/fluent-bit
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Download Fluent Bit's chart
+      ansible.builtin.get_url:
+        url: "{{ hkc_log_chart_url }}"
+        dest: "/var/lib/hkc/charts/fluent-bit-{{ hkc_log_chart_version }}.tgz"
+        checksum: "sha256:{{ hkc_log_chart_sha256 }}"
+        owner: root
+        group: root
+        mode: "0600"
+        timeout: 60
+      # GitHub's release downloads sometimes stall.
+      register: hkc_log_chart_download
+      until: hkc_log_chart_download is succeeded
+      retries: 4
+      delay: 15
+      when: hkc_rke2_node_role == 'server'
+
+    - name: Read the chart
+      ansible.builtin.slurp:
+        src: "/var/lib/hkc/charts/fluent-bit-{{ hkc_log_chart_version }}.tgz"
+      register: hkc_log_chart
+      when: hkc_rke2_node_role == 'server'
+
+    # The Secret's namespace must exist before the Secret. Created with its
+    # pod security labels; the admission policy allows them once the updated
+    # platform namespace list has reached the API server, hence the retries.
+    - name: Look for the log sender's namespace
+      ansible.builtin.command:
+        argv: ["{{ hkc_rke2_kubectl }}", --kubeconfig, "{{ hkc_rke2_kubeconfig }}", get, namespace, hkc-logging]
+      register: hkc_log_ns
+      changed_when: false
+      failed_when: false
+      when: hkc_rke2_is_first_server | bool
+
+    - name: Create the log sender's namespace
+      ansible.builtin.command:
+        argv: ["{{ hkc_rke2_kubectl }}", --kubeconfig, "{{ hkc_rke2_kubeconfig }}", apply, -f, "-"]
+        stdin: "{{ hkc_log_ns_manifest | to_json }}"
+      vars:
+        hkc_log_ns_manifest:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: hkc-logging
+            labels:
+              pod-security.kubernetes.io/enforce: privileged
+              pod-security.kubernetes.io/audit: privileged
+              pod-security.kubernetes.io/warn: privileged
+      register: hkc_log_ns_created
+      until: hkc_log_ns_created.rc == 0
+      retries: 20
+      delay: 6
+      changed_when: true
+      when: hkc_rke2_is_first_server | bool and hkc_log_ns.rc != 0
+
+    - name: Store the destination's settings and credentials
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: hkc-log-destination
+          namespace: hkc-logging
+          data: "{{ hkc_log_secret_data }}"
+      when: hkc_rke2_is_first_server | bool
+
+    - name: Configure the log sender
+      ansible.builtin.template:
+        src: hkc-logging.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-logging.yaml
+        owner: root
+        group: root
+        mode: "0600"
+      when: hkc_rke2_node_role == 'server'
+
+    - name: Wait until the log sender is running
+      ansible.builtin.command:
+        argv:
+          - "{{ hkc_rke2_kubectl }}"
+          - --kubeconfig
+          - "{{ hkc_rke2_kubeconfig }}"
+          - -n
+          - hkc-logging
+          - rollout
+          - status
+          - daemonset/fluent-bit
+          - --timeout=30s
+      register: hkc_log_ready
+      until: hkc_log_ready.rc == 0
+      retries: 40
+      delay: 15
+      changed_when: false
+      when: hkc_rke2_node_role == 'server'
+
+# No destination: remove the sender. The chart is uninstalled before its
+# namespace goes. The buffer folder stays, with anything not yet sent. The
+# manifest leaves every server first, or another server's copy would bring
+# the chart back.
+- name: Remove the log sender when no destination is set
+  when: hkc_log_destination | length == 0 and hkc_rke2_is_first_server | bool
+  block:
+    - name: Remove the log sender's manifest from every server
+      ansible.builtin.file:
+        path: /var/lib/rancher/rke2/server/manifests/hkc-logging.yaml
+        state: absent
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['hkc_servers'] }}"
+
+    - name: Uninstall the log sender
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          k() { {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} "$@"; }
+          k -n kube-system delete helmchart fluent-bit --ignore-not-found --wait --timeout=300s
+          k delete namespace hkc-logging --ignore-not-found --wait --timeout=300s
+        executable: /bin/bash
+      register: hkc_log_removed
+      changed_when: "'deleted' in hkc_log_removed.stdout"

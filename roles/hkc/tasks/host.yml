@@ -1,0 +1,34 @@
+---
+# Host settings RKE2 needs before it starts. Reasons in
+# documentation/hardening.md.
+
+- name: Keep NetworkManager away from Cilium's interfaces
+  ansible.builtin.copy:
+    dest: /etc/NetworkManager/conf.d/hkc-cilium.conf
+    content: |
+      # Managed by HKC. Cilium manages these interfaces, not NetworkManager.
+      [keyfile]
+      unmanaged-devices=interface-name:cilium_*;interface-name:lxc*
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload NetworkManager
+
+- name: Apply NetworkManager settings before RKE2 starts
+  ansible.builtin.meta: flush_handlers
+
+- name: Harden the SSH server
+  ansible.builtin.template:
+    src: sshd-hkc.conf.j2
+    dest: /etc/ssh/sshd_config.d/10-hkc.conf
+    owner: root
+    group: root
+    mode: "0600"
+    validate: /usr/sbin/sshd -t -f %s
+  notify: Reload sshd
+
+- name: Keep the clock synchronised
+  ansible.builtin.systemd_service:
+    name: chronyd
+    enabled: true
+    state: started

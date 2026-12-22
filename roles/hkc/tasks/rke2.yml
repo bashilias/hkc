@@ -1,0 +1,436 @@
+---
+- name: Create the configuration folders
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/rancher/hkc
+    - /etc/rancher/rke2
+
+- name: Install Rancher's signing key
+  ansible.builtin.copy:
+    src: rancher-rpm.asc
+    dest: /etc/rancher/hkc/rancher-rpm.asc
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Read the installed packages
+  ansible.builtin.package_facts:
+    manager: rpm
+
+# An older RKE2 minor version than hkc_rke2_minor means
+# an upgrade. Checked before the repository file changes: Leap Micro's
+# nightly update installs whatever that file points at, so a refused or
+# unreachable version must never get into it.
+- name: Note the installed RKE2 minor version
+  ansible.builtin.set_fact:
+    hkc_upgrade_from: "{{ ansible_facts.packages['rke2-common'][0].version.split('.')[:2] | join('.') }}"
+  when: "'rke2-common' in ansible_facts.packages"
+
+- name: Check the upgrade
+  when:
+    - hkc_upgrade_from is defined
+    - hkc_upgrade_from != hkc_rke2_minor
+  block:
+    - name: Check the upgrade step
+      ansible.builtin.assert:
+        that:
+          - hkc_rke2_minor is version(hkc_upgrade_from, '>')
+          - (hkc_rke2_minor.split('.')[1] | int) - (hkc_upgrade_from.split('.')[1] | int) == 1
+          - hkc_rke2_minor.split('.')[0] == hkc_upgrade_from.split('.')[0]
+        fail_msg: >-
+          RKE2 on {{ inventory_hostname }} is {{ hkc_upgrade_from }}; hkc_rke2_minor is
+          {{ hkc_rke2_minor }}. Kubernetes upgrades one minor version at a time and
+          never downgrades: set hkc_rke2_minor to the next minor version only.
+        quiet: true
+
+    - name: Check that Rancher publishes the new version
+      ansible.builtin.uri:
+        url: https://rpm.rancher.io/rke2/stable/{{ hkc_rke2_minor }}/slemicro/x86_64/repodata/repomd.xml
+        method: HEAD
+      register: hkc_upgrade_repo
+      until: hkc_upgrade_repo.status == 200
+      retries: 2
+      delay: 10
+
+- name: Add the RKE2 package repositories
+  ansible.builtin.template:
+    src: rancher-rke2.repo.j2
+    dest: /etc/zypp/repos.d/rancher-rke2.repo
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Upgrade RKE2 to a new minor version
+  ansible.builtin.include_tasks: upgrade.yml
+  when:
+    - hkc_upgrade_from is defined
+    - hkc_upgrade_from != hkc_rke2_minor
+
+# An upgrade that failed after draining leaves its node cordoned and marked
+# with the hkc/upgrade-cordoned label. A later run finds the new version
+# installed and skips upgrade.yml, so it puts the node back here.
+- name: Finish an upgrade that stopped halfway
+  when:
+    - "'rke2-common' in ansible_facts.packages"
+    - hkc_cluster_nodes | length > 1
+  block:
+    - name: Read the node's name
+      ansible.builtin.command: uname -n
+      register: hkc_upgrade_node
+      changed_when: false
+
+    - name: Look for nodes an upgrade left cordoned
+      ansible.builtin.command:
+        argv:
+          - "{{ hkc_rke2_kubectl }}"
+          - --kubeconfig
+          - "{{ hkc_rke2_kubeconfig }}"
+          - get
+          - nodes
+          - --selector=hkc/upgrade-cordoned
+          - -o
+          - jsonpath={.items[*].metadata.name}
+      delegate_to: "{{ hkc_rke2_first_server }}"
+      register: hkc_upgrade_cordoned
+      changed_when: false
+
+    - name: Put the node back into service
+      ansible.builtin.include_tasks: upgrade-finish.yml
+      when: hkc_upgrade_node.stdout in hkc_upgrade_cordoned.stdout.split()
+
+# The system partition is read-only: packages go into a new snapshot that
+# becomes active after a reboot, so everything is installed in one go.
+# rke2-common pulls in rke2-selinux (NODE-2). Rancher's key is imported inside
+# the snapshot because the RPM database is on the read-only partition; the
+# vendored key's fingerprint is checked by tools/check-keys.sh (SC-4). No
+# --gpg-auto-import-keys: that would accept whatever key any repository offers.
+#
+# transactional-update exits 0 even when the command inside the snapshot
+# fails (seen: a stalled download, zypper exit 4 and the snapshot without
+# RKE2 made the default anyway; checked: `run bash -c "exit 4"` returns 0).
+# The script prints a line of its own only when zypper succeeds, the task
+# looks for that exact line and retries until it finds it. A failed attempt
+# leaves a snapshot with nothing new in it; the next attempt starts from the
+# running system again.
+- name: Install the node's packages into a new snapshot
+  ansible.builtin.command:
+    argv: "{{ hkc_rke2_install_wrapper + hkc_rke2_install_command + hkc_rke2_missing }}"
+  vars:
+    hkc_rke2_install_wrapper:
+      - bash
+      - -c
+      - 'out=$("$@" 2>&1); printf "%s\n" "$out"; grep -qx HKC-PACKAGES-INSTALLED <<<"$out"'
+      - hkc-install
+    hkc_rke2_install_command:
+      - transactional-update
+      - --non-interactive
+      - run
+      - bash
+      - -c
+      - "{{ hkc_rke2_install_script }}"
+      - hkc
+    hkc_rke2_install_script: >-
+      rpm --import /etc/rancher/hkc/rancher-rpm.asc &&
+      zypper --non-interactive install "$@" &&
+      echo HKC-PACKAGES-INSTALLED
+    hkc_rke2_missing: >-
+      {{ ([hkc_rke2_service] + (hkc_longhorn_packages if hkc_longhorn_enabled else []))
+         | reject('in', ansible_facts.packages) | list }}
+  when: hkc_rke2_missing | length > 0
+  changed_when: true
+  register: hkc_rke2_install
+  until: hkc_rke2_install.rc == 0
+  retries: 2
+  delay: 30
+
+- name: Reboot into the new snapshot
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+  # The install runs only when a package is missing and then always changes.
+  when: hkc_rke2_install is not skipped
+
+# The package manager reports success even when the policy module fails to
+# load and RKE2's pods then cannot start. Check it explicitly (NODE-2).
+- name: Read the loaded SELinux policy modules
+  ansible.builtin.command: semodule --list-modules
+  register: hkc_rke2_selinux_modules
+  changed_when: false
+
+- name: Check that RKE2's SELinux policy is loaded
+  ansible.builtin.assert:
+    that: "'rke2' in hkc_rke2_selinux_modules.stdout_lines"
+    fail_msg: "The rke2 SELinux module is not loaded; see /var/log/transactional-update.log."
+
+- name: Create the etcd group
+  ansible.builtin.group:
+    name: etcd
+    system: true
+  when: hkc_rke2_node_role == 'server'
+
+- name: Create the etcd user
+  # NODE-4, SEC-5: RKE2's CIS profile runs etcd as this user.
+  ansible.builtin.user:
+    name: etcd
+    group: etcd
+    system: true
+    shell: /sbin/nologin
+    create_home: false
+    comment: etcd user
+  when: hkc_rke2_node_role == 'server'
+
+- name: Install the kernel settings RKE2's CIS profile expects
+  # NODE-3: RKE2 ships the file and checks the values at start-up.
+  ansible.builtin.copy:
+    src: /usr/share/rke2/rke2-cis-sysctl.conf
+    dest: /etc/sysctl.d/60-rke2-cis.conf
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Apply kernel settings
+
+- name: Apply kernel settings now
+  ansible.builtin.meta: flush_handlers
+
+# IAM-1: only when the operator names an identity provider.
+- name: Write the sign-in configuration
+  ansible.builtin.template:
+    src: hkc-authentication.yaml.j2
+    dest: /etc/rancher/rke2/hkc-authentication.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  when: hkc_oidc_issuer_url | length > 0 and hkc_rke2_node_role == 'server'
+
+# WL-1, WL-2: RKE2's pod security settings, exempting only HKC's system
+# namespaces. The API server reads this file at start only.
+- name: Write the pod security configuration
+  ansible.builtin.template:
+    src: hkc-pss.yaml.j2
+    dest: /etc/rancher/rke2/hkc-pss.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  register: hkc_rke2_pss
+  when: hkc_rke2_node_role == 'server'
+
+# LOG-1: HKC's audit policy. RKE2 mounts files named in its options into the
+# API server's pod and restarts it when their content changes; the API server
+# reads the policy at start only, so a change restarts RKE2.
+- name: Write the audit policy
+  ansible.builtin.template:
+    src: hkc-audit-policy.yaml.j2
+    dest: /etc/rancher/rke2/hkc-audit-policy.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  register: hkc_rke2_audit_policy
+  when: hkc_rke2_node_role == 'server'
+
+# A joining node needs the cluster's token. Read from the first server
+# over Ansible's own connection, kept in memory and never logged.
+- name: Read the join token from the first server
+  ansible.builtin.slurp:
+    src: /var/lib/rancher/rke2/server/token
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_rke2_token_file
+  no_log: true
+  when: not (hkc_rke2_is_first_server | bool) and hkc_rke2_token | length == 0
+
+- name: Choose the join token
+  ansible.builtin.set_fact:
+    hkc_rke2_join_token: >-
+      {{ hkc_rke2_token if hkc_rke2_token | length > 0
+         else (hkc_rke2_token_file.content | b64decode | trim) if hkc_rke2_token_file is not skipped
+         else '' }}
+  no_log: true
+
+# No diff: the file holds the join token on joining nodes.
+- name: Write the RKE2 configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/rancher/rke2/config.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  diff: false
+  register: hkc_rke2_config
+
+# Server nodes only: RKE2 applies the manifests from any server and keeps
+# them applied, so every server carries the same files.
+- name: Write the cluster's manifests
+  when: hkc_rke2_node_role == 'server'
+  block:
+    # RKE2 owns this folder and sets its mode itself; setting one here made every
+    # second run change it back. The role only creates it when it is missing.
+    - name: Create RKE2's manifests folder
+      ansible.builtin.file:
+        path: /var/lib/rancher/rke2/server/manifests
+        state: directory
+        owner: root
+        group: root
+        mode: "u=rwx,g-w,o-w"
+
+    # RKE2 applies everything in this folder and keeps it applied.
+    - name: Configure RKE2's Cilium chart
+      ansible.builtin.template:
+        src: rke2-cilium-config.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/rke2-cilium-config.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # NET-6, NET-9: Traefik serves HTTPS only and has no dashboard.
+    - name: Configure RKE2's Traefik chart
+      ansible.builtin.template:
+        src: rke2-traefik-config.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # NET-2, NET-4: cluster-wide network rules for pods.
+    - name: Configure the cluster-wide network rules
+      ansible.builtin.template:
+        src: hkc-network-policies.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-network-policies.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # NET-7: admission policies.
+    - name: Configure the admission policies
+      ansible.builtin.template:
+        src: hkc-admission-policies.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-admission-policies.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # NODE-9: the host firewall. RKE2 applies it once Cilium's
+    # resource types exist.
+    - name: Configure the host firewall
+      ansible.builtin.template:
+        src: hkc-host-firewall.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-host-firewall.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # Folders the role creates before RKE2's first start get the generic label
+    # var_lib_t and RKE2's own folders below them inherit it. SELinux then stops
+    # the API server from writing its audit log. restorecon gives them the labels
+    # from RKE2's policy; it prints nothing once they are right.
+    # Only the paths the role creates: a recursive run would walk containerd's
+    # image store on every later run and could undo labels containerd sets.
+    - name: Give RKE2's folders their SELinux labels
+      ansible.builtin.command:
+        argv:
+          - restorecon
+          - -v
+          - /var/lib/rancher
+          - /var/lib/rancher/rke2
+          - /var/lib/rancher/rke2/server
+          - /var/lib/rancher/rke2/server/manifests
+          - /var/lib/rancher/rke2/server/manifests/rke2-cilium-config.yaml
+          - /var/lib/rancher/rke2/server/manifests/hkc-host-firewall.yaml
+          - /var/lib/rancher/rke2/server/manifests/hkc-network-policies.yaml
+          - /var/lib/rancher/rke2/server/manifests/hkc-admission-policies.yaml
+          - /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml
+      register: hkc_rke2_restorecon
+      changed_when: hkc_rke2_restorecon.stdout | length > 0
+
+# RKE2's unit has no start timeout, so a failing start would block forever.
+# Start without waiting and give the readiness check below a time limit.
+- name: Start RKE2, or restart it after a configuration change
+  ansible.builtin.systemd_service:
+    name: "{{ hkc_rke2_service }}"
+    enabled: true
+    state: "{{ 'restarted' if hkc_rke2_restart | bool else 'started' }}"
+    no_block: true
+  vars:
+    hkc_rke2_restart: >-
+      {{ hkc_rke2_config is changed or hkc_rke2_pss is changed
+         or hkc_rke2_audit_policy is changed }}
+
+# Right after a restart the old API server may still answer, so the node
+# check alone could pass too early. systemd reports RKE2 "active" only once
+# RKE2 has signalled that it is up.
+- name: Wait until RKE2 reports that it is up
+  ansible.builtin.systemd_service:
+    name: "{{ hkc_rke2_service }}"
+  register: hkc_rke2_active
+  until: hkc_rke2_active.status.ActiveState == "active"
+  # The first start pulls every image: allow 15 minutes.
+  retries: 60
+  delay: 15
+  failed_when: false
+
+- name: Fail if RKE2 did not come up
+  ansible.builtin.assert:
+    that: hkc_rke2_active.status.ActiveState == "active"
+    fail_msg: >-
+      {{ hkc_rke2_service }} is '{{ hkc_rke2_active.status.ActiveState }}' after 15 minutes. See
+      journalctl -u {{ hkc_rke2_service }} and /var/lib/rancher/rke2/agent/logs/kubelet.log.
+
+# RKE2 names the node after its host name.
+- name: Read the node's name
+  ansible.builtin.command: uname -n
+  register: hkc_rke2_node_name
+  changed_when: false
+
+# Agents have no admin credentials: ask the first server.
+- name: Wait until the node is ready
+  ansible.builtin.command: >-
+    {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }}
+    wait --for=condition=Ready node/{{ hkc_rke2_node_name.stdout }} --timeout=30s
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_rke2_ready
+  until: hkc_rke2_ready.rc == 0
+  # The first start pulls every image: allow 15 minutes.
+  retries: 60
+  delay: 15
+  changed_when: false
+
+# DR-2: RKE2 reads its S3 settings from this Secret at every snapshot, so the
+# credentials are not in its configuration file.
+- name: Store the S3 settings for etcd snapshots
+  ansible.builtin.include_tasks: secret.yml
+  vars:
+    hkc_secret:
+      name: hkc-etcd-s3
+      namespace: kube-system
+      type: etcd.k3s.cattle.io/s3-config-secret
+      data:
+        etcd-s3-endpoint: "{{ hkc_etcd_s3.endpoint }}"
+        etcd-s3-bucket: "{{ hkc_etcd_s3.bucket }}"
+        etcd-s3-access-key: "{{ hkc_etcd_s3.access_key }}"
+        etcd-s3-secret-key: "{{ hkc_etcd_s3.secret_key }}"
+        etcd-s3-folder: "{{ hkc_etcd_s3.folder | default('') }}"
+        etcd-s3-region: "{{ hkc_etcd_s3.region | default('us-east-1') }}"
+        etcd-s3-endpoint-ca: "{{ hkc_etcd_s3.endpoint_ca | default('') }}"
+  when: hkc_etcd_s3 | length > 0 and hkc_rke2_is_first_server | bool
+
+# IAM-6: the admission policy covers service accounts created from now on;
+# this fixes the default accounts of namespaces that existed before it.
+- name: Stop existing default service accounts from mounting a token
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      k() { {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} "$@"; }
+      k get serviceaccounts -A --field-selector metadata.name=default \
+        -o jsonpath='{range .items[*]}{.metadata.namespace} {.automountServiceAccountToken}{"\n"}{end}' |
+        awk '$2 != "false" {print $1}' |
+        while read -r ns; do
+          k -n "$ns" patch serviceaccount default -p '{"automountServiceAccountToken": false}' >/dev/null
+          echo "$ns"
+        done
+    executable: /bin/bash
+  register: hkc_rke2_default_sa
+  changed_when: hkc_rke2_default_sa.stdout | length > 0
+  when: hkc_rke2_is_first_server | bool

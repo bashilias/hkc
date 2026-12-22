@@ -1,0 +1,41 @@
+# Managed by HKC. Every setting is explained in documentation/hardening.md.
+profile: cis
+selinux: true
+{% if hkc_rke2_node_ip %}
+node-ip: "{{ hkc_rke2_node_ip }}"
+{% endif %}
+{% if not (hkc_rke2_is_first_server | bool) %}
+server: "https://{{ hkc_rke2_server_address | trim }}:9345"
+{% endif %}
+{% if hkc_rke2_join_token | default('') %}
+token: "{{ hkc_rke2_join_token }}"
+{% endif %}
+{% if hkc_rke2_node_role == 'server' %}
+cni: cilium
+disable:
+  - rke2-security-responder
+write-kubeconfig-mode: "0600"
+secrets-encryption-provider: secretbox
+pod-security-admission-config-file: /etc/rancher/rke2/hkc-pss.yaml
+audit-policy-file: /etc/rancher/rke2/hkc-audit-policy.yaml
+etcd-snapshot-schedule-cron: "{{ hkc_etcd_snapshot_schedule }}"
+etcd-snapshot-retention: {{ hkc_etcd_snapshot_retention }}
+etcd-snapshot-compress: true
+{% if hkc_etcd_s3 | length > 0 %}
+etcd-s3: true
+etcd-s3-config-secret: hkc-etcd-s3
+{% endif %}
+kube-apiserver-arg:
+  - "enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs"
+  - "tls-min-version=VersionTLS12"
+{% if hkc_oidc_issuer_url %}
+  - "authentication-config=/etc/rancher/rke2/hkc-authentication.yaml"
+{% endif %}
+{% endif %}
+kubelet-arg:
+  - "seccomp-default=true"
+  - "pod-max-pids={{ hkc_kubelet_pod_max_pids }}"
+  - "image-gc-high-threshold={{ hkc_kubelet_image_gc_high }}"
+  - "image-gc-low-threshold={{ hkc_kubelet_image_gc_low }}"
+  - "tls-min-version=VersionTLS12"
+  - "tls-cipher-suites={{ hkc_tls_cipher_suites | join(',') }}"

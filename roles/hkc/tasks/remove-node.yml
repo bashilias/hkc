@@ -1,0 +1,109 @@
+---
+# Take one node out of the cluster. Runs on the first server, through
+# playbooks/remove_node.yml. Reasons in
+# documentation/how-to/add-or-remove-a-node.md.
+
+- name: Check which node to remove
+  ansible.builtin.assert:
+    that:
+      - hkc_remove_node | default('') | length > 0
+      - hkc_remove_node in hkc_cluster_nodes
+      - hkc_remove_node != hkc_rke2_first_server
+    fail_msg: >-
+      Set hkc_remove_node to the inventory name of a server or agent other than
+      the first server ({{ hkc_rke2_first_server }}). Every node joins through the
+      first server: to retire it, first make another server the first one in the
+      inventory and run site.yml, then remove the old one.
+    quiet: true
+
+- name: Check that enough servers remain
+  ansible.builtin.assert:
+    that: >-
+      hkc_remove_node not in groups['hkc_servers']
+      or ((groups['hkc_servers'] | length - 1) >= 3 and (groups['hkc_servers'] | length - 1) is odd)
+      or hkc_single_server_ok | bool
+    fail_msg: >-
+      Removing {{ hkc_remove_node }} leaves {{ groups['hkc_servers'] | length - 1 }}
+      server(s). etcd needs three or more, an odd number, to survive the loss of
+      one (DR-6). Add a server first, or set hkc_single_server_ok: true to
+      accept it.
+    quiet: true
+
+- name: Check that a machine that is gone is named
+  ansible.builtin.assert:
+    that: >-
+      not (hkc_remove_node_unreachable | default(false) | bool)
+      or hkc_remove_node_name | default('') | length > 0
+    fail_msg: >-
+      {{ hkc_remove_node }} cannot be asked for its name: set hkc_remove_node_name
+      to its name in Kubernetes (kubectl get nodes).
+    quiet: true
+
+# The node's name in Kubernetes is its host name, which may differ from its
+# inventory name. A machine that is already gone cannot be asked: then the
+# operator names it.
+- name: Read the node's name
+  ansible.builtin.command: uname -n
+  delegate_to: "{{ hkc_remove_node }}"
+  register: hkc_remove_uname
+  changed_when: false
+  when: hkc_remove_node_name | default('') | length == 0
+
+- name: Choose the node's name
+  ansible.builtin.set_fact:
+    hkc_remove_name: "{{ hkc_remove_node_name | default('') or hkc_remove_uname.stdout }}"
+
+# Moves its pods to the other nodes, honouring PodDisruptionBudgets and
+# Longhorn's drain policy; a drain that cannot finish stops here.
+- name: Drain the node
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - drain
+      - "{{ hkc_remove_name }}"
+      - --ignore-daemonsets
+      - --delete-emptydir-data
+      - --timeout={{ hkc_upgrade_drain_timeout }}
+  changed_when: true
+  when: not (hkc_remove_node_unreachable | default(false) | bool)
+
+- name: Stop RKE2 on the node
+  ansible.builtin.systemd_service:
+    name: "rke2-{{ 'server' if hkc_remove_node in groups['hkc_servers'] else 'agent' }}"
+    state: stopped
+    enabled: false
+  delegate_to: "{{ hkc_remove_node }}"
+  when: not (hkc_remove_node_unreachable | default(false) | bool)
+
+# For a server, RKE2 also takes it out of etcd when its node object goes.
+- name: Delete the node from the cluster
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - delete
+      - node
+      - "{{ hkc_remove_name }}"
+      - --wait
+      - --timeout=300s
+  changed_when: true
+
+# Stopping the service leaves its containers running (the unit stops only
+# the rke2 process). Done after the node is deleted: for a server, its etcd
+# member must leave the cluster first.
+- name: Stop what still runs on the node
+  ansible.builtin.command: /usr/bin/rke2-killall.sh
+  delegate_to: "{{ hkc_remove_node }}"
+  changed_when: true
+  when: not (hkc_remove_node_unreachable | default(false) | bool)
+
+- name: Say what is left to do
+  ansible.builtin.debug:
+    msg: >-
+      {{ hkc_remove_name }} is out of the cluster. Remove it from the inventory and
+      from hkc_node_cidrs if it had an address of its own there. Reinstall the
+      machine before it joins any cluster again: its disk still holds the
+      cluster's data and certificates.

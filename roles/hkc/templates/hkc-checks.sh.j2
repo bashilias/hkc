@@ -1,0 +1,646 @@
+#!/bin/bash
+# {{ ansible_managed | default('Managed by HKC') }}
+# HKC's own checks (documentation/the-audit.md). Read-only. Prints PASS/FAIL per
+# check, or with --json one JSON report. Exits non-zero if any check fails.
+set -u
+# shellcheck disable=SC2329 # called through check
+k() { /var/lib/rancher/rke2/bin/kubectl --kubeconfig /etc/rancher/rke2/rke2.yaml "$@"; }
+json=0; [ "${1:-}" = --json ] && json=1
+results=$(mktemp -d); trap 'rm -rf "$results"' EXIT
+failed=0 n=0
+check() {
+  # check NAME CONTROLS COMMAND...: CONTROLS is a comma-separated list.
+  local name=$1 controls=$2 out result; shift 2
+  # Exit status 3 means "the operator's responsibility" (EVD-6): never a pass.
+  local rc=0; out=$("$@" 2>&1) || rc=$?
+  case $rc in 0) result=pass ;; 3) result=operator ;; *) result=fail; failed=1 ;; esac
+  n=$((n + 1))
+  printf '%s\n%s\n%s\n' "$name" "$controls" "$result" >"$results/$(printf %03d "$n").meta"
+  printf '%s' "$out" >"$results/$(printf %03d "$n").out"
+  [ "$json" = 1 ] && return
+  # A failing check prints its output, so the log holds the evidence.
+  case $result in
+    pass) echo "PASS $name" ;;
+    operator) echo "OPERATOR $name: $out" ;;
+    *) echo "FAIL $name"; while IFS= read -r line; do printf '    %s\n' "$line"; done <<<"$out" ;;
+  esac
+}
+report() {
+  python3 -I - "$results" <<'PY'
+import json, os, socket, sys
+d = sys.argv[1]
+checks = []
+for f in sorted(x for x in os.listdir(d) if x.endswith(".meta")):
+    name, controls, result = open(os.path.join(d, f)).read().splitlines()
+    evidence = open(os.path.join(d, f[:-5] + ".out"), errors="replace").read()
+    checks.append({"name": name, "controls": controls.split(","), "result": result,
+                   "evidence": evidence[-4000:]})
+print(json.dumps({"node": socket.gethostname(), "checks": checks,
+                  "result": "fail" if any(c["result"] == "fail" for c in checks) else "pass"}, indent=1))
+PY
+}
+# shellcheck disable=SC2329 # called through check
+no_unhealthy_pods() {
+  # Pods may still be starting right after the node turns Ready.
+  for _ in $(seq 60); do
+    [ -z "$(k get pods -A --no-headers --field-selector=status.phase!=Running,status.phase!=Succeeded 2>/dev/null)" ] && return 0
+    sleep 10
+  done
+  k get pods -A >&2
+  return 1
+}
+# shellcheck disable=SC2329 # called through check
+unconfined_pods_published() {
+  # NODE-2: SELinux confines every container, except where HKC publishes an
+  # exception (hkc_selinux_unconfined_allowed, "namespace/Kind/owner"). A pod
+  # that asks for spc_t, the type that SELinux does not confine, fails the
+  # check unless its owner is listed.
+  k get pods -A -o json | python3 -I -c '
+import json, sys
+allowed = set(sys.argv[1:])
+found, wrong = set(), set()
+for pod in json.load(sys.stdin)["items"]:
+    spec = pod["spec"]
+    contexts = [spec.get("securityContext") or {}]
+    contexts += [c.get("securityContext") or {} for c in spec.get("containers", []) + spec.get("initContainers", [])]
+    if not any((c.get("seLinuxOptions") or {}).get("type") == "spc_t" for c in contexts):
+        continue
+    owner = (pod["metadata"].get("ownerReferences") or [{"kind": "Pod", "name": pod["metadata"]["name"]}])[0]
+    key = "%s/%s/%s" % (pod["metadata"]["namespace"], owner["kind"], owner["name"])
+    (found if key in allowed else wrong).add(key)
+if wrong:
+    print("Unconfined (spc_t) without a published exception: " + ", ".join(sorted(wrong)))
+    sys.exit(1)
+print("Published exceptions: " + (", ".join(sorted(found)) if found else "none running"))
+' {{ hkc_selinux_unconfined_allowed | map('quote') | join(' ') }}
+}
+# shellcheck disable=SC2329 # called through check
+snapper_cleans_up() {
+  # UPD-4: Leap Micro's snapper settings, kept: old snapshots are removed by
+  # number and by space, every day.
+  local f=/etc/snapper/configs/root setting
+  systemctl is-active --quiet snapper-cleanup.timer || { echo "snapper-cleanup.timer is not active"; return 1; }
+  for setting in 'NUMBER_CLEANUP="yes"' 'NUMBER_LIMIT="[0-9-]+"' 'SPACE_LIMIT="[0-9.]+"' 'FREE_LIMIT="[0-9.]+"'; do
+    grep -Eqx "$setting" "$f" || { echo "$f lacks $setting"; return 1; }
+  done
+  grep -E '^(NUMBER_LIMIT|SPACE_LIMIT|FREE_LIMIT)=' "$f" | tr '\n' ' '
+}
+# shellcheck disable=SC2329 # called through check
+no_selinux_denials() {
+  # Denials since this boot only. The audit log survives reboots and the
+  # rke2-selinux package's install script runs restorecon inside
+  # transactional-update before the reboot that loads RKE2's policy; its
+  # denials there say nothing about the running system.
+  local boot denials
+  boot=$(sed -n 's/^btime //p' /proc/stat)
+  denials=$(journalctl -k -b --no-pager 2>/dev/null | grep 'avc: *denied'
+    python3 -I - "$boot" <<'PY'
+import re, sys
+boot = int(sys.argv[1])
+for line in open("/var/log/audit/audit.log", errors="replace"):
+    m = re.search(r"msg=audit\((\d+)\.", line)
+    if re.search(r"avc: +denied", line) and m and int(m.group(1)) >= boot:
+        print(line, end="")
+PY
+  )
+  # Published exceptions (hkc_selinux_known_denials): reported, not failed.
+  local known
+  known=$(grep -E -f <(printf '%s\n' {{ hkc_selinux_known_denials | map('quote') | join(' ') }}) <<<"$denials" || true)
+  denials=$(grep -v -x -F -f <(printf '%s\n' "$known") <<<"$denials" || true)
+  [ -n "$known" ] && echo "Published exceptions: $(wc -l <<<"$known") denial(s), for example: $(head -n 1 <<<"$known")"
+  [ -z "$denials" ] && return 0
+  echo "$denials"
+  return 1
+}
+
+# shellcheck disable=SC2329 # called through check
+labels_match_policy() {
+  # The folders the role creates and RKE2's log folder below them, carry the
+  # labels RKE2's SELinux policy defines.
+  local wrong
+  wrong=$(restorecon -nv /var/lib/rancher /var/lib/rancher/rke2 /var/lib/rancher/rke2/server \
+    /var/lib/rancher/rke2/server/logs /var/lib/rancher/rke2/server/manifests \
+    /var/lib/rancher/rke2/server/manifests/rke2-cilium-config.yaml)
+  [ -z "$wrong" ] || { echo "$wrong"; return 1; }
+}
+# shellcheck disable=SC2329 # called through check
+nm_ignores_cilium() {
+  # Every Cilium interface NetworkManager sees must be unmanaged (P1-1a).
+  local devs
+  devs=$(nmcli -t -f DEVICE,STATE device | grep -E '^(cilium_|lxc)')
+  [ -n "$devs" ] || { echo "no Cilium interfaces found"; return 1; }
+  ! grep -v ':unmanaged$' <<<"$devs"
+}
+# shellcheck disable=SC2329 # called through check
+kubelet_keeps_pull_check() {
+  # AlwaysPullImages stays off only while this feature gate is on.
+  ! tr '\0' '\n' <"/proc/$(pgrep -xo kubelet)/cmdline" | grep -q 'KubeletEnsureSecretPulledImages=false'
+}
+# shellcheck disable=SC2329 # called through check
+sshd_is() {
+  # The effective sshd setting, as sshd itself reads its files.
+  grep -qx "$1 $2" <<<"$(sshd -T)"
+}
+# shellcheck disable=SC2329 # called through check
+sshd_no_sha1() { ! grep -q '^macs .*sha1' <<<"$(sshd -T)"; }
+# shellcheck disable=SC2329 # called through check
+clock_synchronised() {
+  local t
+  t=$(chronyc tracking)
+  echo "$t"
+  grep -q '^Leap status *: Normal' <<<"$t"
+}
+# shellcheck disable=SC2329 # called through check
+default_accounts_mount_no_token() {
+  local left
+  left=$(k get serviceaccounts -A --field-selector metadata.name=default \
+    -o jsonpath='{range .items[*]}{.metadata.namespace} {.automountServiceAccountToken}{"\n"}{end}' |
+    awk '$2 != "false" {printf "%s ", $1}')
+  [ -z "$left" ] || { echo "default account mounts a token in: $left"; return 1; }
+}
+# shellcheck disable=SC2329 # called through check
+pod_security_exempts() {
+  # WL-1: the API server runs HKC's pod security file, which enforces
+  # "restricted" and exempts exactly the given namespaces.
+  local f=/etc/rancher/rke2/hkc-pss.yaml got
+  apiserver_has "--admission-control-config-file=$f" || { echo "the API server does not use $f"; return 1; }
+  grep -q '^ *enforce: "restricted"' "$f" || { echo "$f does not enforce restricted"; return 1; }
+  got=$(sed -n '/^ *namespaces:/,$p' "$f" | sed -n 's/^ *- "\([^"]*\)"$/\1/p' | paste -sd,)
+  [ "$got" = "$1" ] || { echo "$f exempts '$got', want '$1'"; return 1; }
+}
+# shellcheck disable=SC2329 # called through check
+default_storage_encrypted() {
+  # SEC-8: exactly one default StorageClass and it encrypts its volumes.
+  local got
+  got=$(k get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}={.parameters.encrypted} {end}')
+  echo "default classes: $got"
+  [ "$got" = "hkc-encrypted=true " ]
+}
+# shellcheck disable=SC2329 # called through check
+rke2_config_has() {
+  # Every argument is a whole line of RKE2's configuration file.
+  local line
+  for line in "$@"; do
+    grep -qxF -- "$line" /etc/rancher/rke2/config.yaml || { echo "missing: $line"; return 1; }
+  done
+}
+# shellcheck disable=SC2329 # called through check
+volume_backups_scheduled() {
+  # DR-3: Longhorn reaches its backup target and the nightly job exists.
+  local avail job
+  avail=$(k -n longhorn-system get backuptargets.longhorn.io default -o jsonpath='{.status.available}')
+  job=$(k -n longhorn-system get recurringjobs.longhorn.io hkc-backup -o jsonpath='{.spec.task} {.spec.groups}')
+  echo "target available: $avail; job: $job"
+  [ "$avail" = true ] && [ "$job" = 'backup ["default"]' ]
+}
+# shellcheck disable=SC2329 # called through check
+workload_exceptions() { # Namespaces exempt from WL-3 and WL-4 are the operator's to review
+  local ns
+  ns=$(k get namespaces -l hkc-workload-exception=true -o jsonpath='{.items[*].metadata.name}')
+  [ -z "$ns" ] && { echo "none"; return 0; }
+  echo "Exempt from the workload rules: $ns"; return 3
+}
+# shellcheck disable=SC2329 # called through check
+servers_survive_one_loss() { # DR-6: three or more etcd members, an odd number
+  local n
+  n=$(k get nodes -l node-role.kubernetes.io/etcd=true -o name | wc -l)
+  if [ "$n" -ge 3 ] && [ $((n % 2)) = 1 ]; then echo "$n servers"; return 0; fi
+{% if hkc_single_server_ok %}
+  echo "$n server(s): the control plane does not survive the loss of a server (hkc_single_server_ok)"; return 3
+{% else %}
+  echo "$n server(s): DR-6 asks for three or more, an odd number"; return 1
+{% endif %}
+}
+# shellcheck disable=SC2329 # called through check
+not_active() { ! systemctl is-active --quiet "$1" && ! systemctl is-enabled --quiet "$1"; }
+# shellcheck disable=SC2329 # called through check
+operator() { echo "$1"; return 3; }
+# shellcheck disable=SC2329 # called through check
+audit_policy_is_hkc() {
+  # LOG-1: the running API server uses HKC's policy and the log is being
+  # written. RKE2's own policy writes nothing; HKC's records every request
+  # that is not routine, including the reads this audit makes.
+  local f=/etc/rancher/rke2/hkc-audit-policy.yaml log=/var/lib/rancher/rke2/server/logs/audit.log
+  apiserver_has "--audit-policy-file=$f" || { echo "the API server does not use $f"; return 1; }
+  grep -q '^# Managed by HKC' "$f" || { echo "$f is not HKC's policy"; return 1; }
+  grep -q '^  - level: Metadata$' "$f" || { echo "$f has no metadata rules"; return 1; }
+  [ -n "$(find "$log" -mmin -10 -size +0c 2>/dev/null)" ] || { echo "$log not written in the last 10 minutes"; return 1; }
+  echo "policy $f; $log last written $(date -r "$log" -Is)"
+}
+# shellcheck disable=SC2329 # called through check
+audit_log_rotation() {
+  # LOG-2: RKE2's rotation, 30 days, 10 files of 100 MB.
+  local flag
+  for flag in --audit-log-maxage=30 --audit-log-maxbackup=10 --audit-log-maxsize=100; do
+    apiserver_has "$flag" || { echo "the API server runs without $flag"; return 1; }
+  done
+}
+# shellcheck disable=SC2329 # called through check
+log_sender_running() {
+  # LOG-3: Fluent Bit runs on every node and is ready. It turns unready after
+  # repeated failed sends, so this also fails while the destination is down.
+  k -n hkc-logging rollout status daemonset/fluent-bit --timeout=120s
+}
+# shellcheck disable=SC2329 # called through check
+apiserver_refuses_anonymous() {
+  # CP-2: a request without credentials gets 401, not data.
+  local code
+  code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:6443/version)
+  echo "HTTP $code"
+  [ "$code" = 401 ]
+}
+# shellcheck disable=SC2329 # called through check
+apiserver_has() {
+  # The running API server was started with this exact flag.
+  tr '\0' '\n' <"/proc/$(pgrep -xo kube-apiserver)/cmdline" | grep -qxF -- "$1"
+}
+# shellcheck disable=SC2329 # called through check
+cilium_encryption_wireguard() {
+  # NET-5: Cilium on this node encrypts pod traffic to other nodes.
+  local out
+  out=$(k -n kube-system exec ds/cilium -c cilium-agent -- cilium-dbg encrypt status 2>&1)
+  echo "$out"
+  grep -qi '^Encryption: *Wireguard' <<<"$out"
+}
+# shellcheck disable=SC2329 # called through check
+cilium_policies_valid() { # cilium_policies_valid NAME...: Cilium accepted each one
+  local name valid bad=0
+  for name in "$@"; do
+    valid=$(k get ciliumclusterwidenetworkpolicy "$name" \
+      -o jsonpath='{.status.conditions[?(@.type=="Valid")].status}' 2>&1) || true
+    [ "$valid" = True ] || { echo "$name: ${valid:-no status}"; bad=1; }
+  done
+  return "$bad"
+}
+# shellcheck disable=SC2329 # called through check
+nothing_reports_home() {
+  local found
+  found=$(k get -A cronjobs,deployments,daemonsets,helmcharts -o name 2>&1 | grep -i security-responder) || true
+  [ -z "$found" ] || { echo "$found"; return 1; }
+}
+# shellcheck disable=SC2329 # called through check
+kubelet_has() {
+  # The running kubelet was started with these exact flags.
+  local args flag
+  args=$(tr '\0' '\n' <"/proc/$(pgrep -xo kubelet)/cmdline")
+  for flag in "$@"; do
+    grep -qxF -- "$flag" <<<"$args" || { echo "the kubelet runs without $flag"; return 1; }
+  done
+}
+# shellcheck disable=SC2329 # called through check
+etcd_requires_client_certs() {
+  # RKE2 passes etcd its settings in a config file, not as flags.
+  # The section is client-transport-security or peer-transport-security.
+  local section
+  section=$(sed -n "/^$1:/,/^[^ ]/p" /var/lib/rancher/rke2/server/db/etcd/config)
+  echo "$section"
+  grep -q '^  client-cert-auth: true$' <<<"$section"
+}
+# shellcheck disable=SC2329 # called through check
+etcd_runs_as_etcd() { [ "$(ps -o user= -p "$(pgrep -xo etcd)")" = etcd ]; }
+# shellcheck disable=SC2329 # called through check
+etcd_data_closed() {
+  local s
+  s=$(stat -c '%U %a' /var/lib/rancher/rke2/server/db/etcd)
+  echo "$s"
+  [ "$s" = "etcd 700" ]
+}
+# shellcheck disable=SC2329 # called through check
+certs_within_limits() {
+  # CP-7: leaf certificates last at most 366 days and none expires within
+  # 30 days; certificate authorities at most 3650 days.
+  local f days ca bad=0
+  while read -r f; do
+    days=$(( ($(date -d "$(openssl x509 -in "$f" -noout -enddate | cut -d= -f2)" +%s) \
+      - $(date -d "$(openssl x509 -in "$f" -noout -startdate | cut -d= -f2)" +%s)) / 86400 ))
+    ca=$(openssl x509 -in "$f" -noout -ext basicConstraints 2>/dev/null | grep -c 'CA:TRUE' || true)
+    if { [ "$ca" = 0 ] && [ "$days" -gt 366 ]; } || { [ "$ca" != 0 ] && [ "$days" -gt 3650 ]; } \
+      || ! openssl x509 -in "$f" -noout -checkend $((30 * 86400)) >/dev/null; then
+      echo "$f: $days days, CA=$ca"; bad=1
+    fi
+  done < <(find /var/lib/rancher/rke2/server/tls /var/lib/rancher/rke2/agent -maxdepth 2 -name '*.crt')
+  return "$bad"
+}
+# shellcheck disable=SC2329 # called through check
+ca_keys_root_only() {
+  local wrong
+  wrong=$(find /var/lib/rancher/rke2/server/tls -name '*-ca.key' \( ! -user root -o -perm /077 \) -print)
+  [ -z "$wrong" ] || { echo "$wrong"; return 1; }
+}
+
+check system-read-only NODE-1 grep -qx ro <(findmnt --noheadings --output OPTIONS / | tr , '\n')
+check selinux-enforcing NODE-2 test "$(getenforce)" = Enforcing
+check rke2-selinux-installed NODE-2 rpm -q rke2-selinux
+check rke2-selinux-loaded NODE-2 grep -qx rke2 <(semodule --list-modules)
+check selinux-labels-match-policy NODE-2 labels_match_policy
+# Agents have no admin credentials: cluster and control plane checks run on servers.
+{% if hkc_rke2_node_role == 'server' %}
+check node-ready CP-1 k wait --for=condition=Ready node --all --timeout=120s
+check cilium-ready NET-1 k -n kube-system rollout status daemonset/cilium --timeout=600s
+check pods-healthy CP-1 no_unhealthy_pods
+{% endif %}
+check no-selinux-denials NODE-2 no_selinux_denials
+{% if hkc_rke2_node_role == 'server' %}
+check unconfined-only-where-published NODE-2 unconfined_pods_published
+{% endif %}
+check nm-ignores-cilium NET-1 nm_ignores_cilium
+{% if hkc_rke2_node_role == 'server' %}
+check pod-traffic-encrypted NET-5 cilium_encryption_wireguard
+check network-rules-in-force NET-2,NET-3,NET-4 cilium_policies_valid hkc-default-deny hkc-system-egress hkc-dns-upstream hkc-deny-metadata
+check no-security-responder NET-3 nothing_reports_home
+{% if hkc_kured_enabled %}
+check kured-on-every-node UPD-2 k -n kube-system rollout status daemonset/kured --timeout=120s
+{% endif %}
+{% endif %}
+check sshd-no-root-login NODE-10 sshd_is permitrootlogin no
+check sshd-no-passwords NODE-10 sshd_is passwordauthentication no
+check sshd-no-keyboard-interactive NODE-10 sshd_is kbdinteractiveauthentication no
+check sshd-no-x11 NODE-10,NODE-12 sshd_is x11forwarding no
+check sshd-no-sha1-macs NODE-10 sshd_no_sha1
+check clock-synchronised NODE-11 clock_synchronised
+{% if hkc_kured_enabled %}
+check updates-reboot-through-kured UPD-2 grep -qx REBOOT_METHOD=kured /etc/transactional-update.conf
+check update-timer-on UPD-2 systemctl is-enabled --quiet transactional-update.timer
+check rebootmgr-off UPD-2 not_active rebootmgr.service
+{% endif %}
+{% if hkc_rke2_node_role == 'server' %}
+check servers-survive-one-loss DR-6 servers_survive_one_loss
+check etcd-client-cert-auth SEC-1 etcd_requires_client_certs client-transport-security
+check etcd-peer-client-cert-auth SEC-1 etcd_requires_client_certs peer-transport-security
+check etcd-runs-as-etcd SEC-5 etcd_runs_as_etcd
+check etcd-data-closed SEC-5 etcd_data_closed
+check certificates-within-limits CP-7 certs_within_limits
+check ca-keys-root-only CP-7 ca_keys_root_only
+{% if hkc_oidc_issuer_url %}
+check oidc-sign-in IAM-1 apiserver_has --authentication-config=/etc/rancher/rke2/hkc-authentication.yaml
+{% else %}
+check oidc-sign-in IAM-1 operator "No identity provider configured (hkc_oidc_issuer_url); people sign in how the operator arranges"
+{% endif %}
+check mfa-at-sign-in IAM-2 operator "Multi-factor authentication is enforced by the identity provider"
+check default-sa-no-token IAM-6 default_accounts_mount_no_token
+check pod-security-exempts-system-only WL-1 pod_security_exempts "{{ hkc_system_namespaces | join(',') }}"
+check workload-exceptions WL-2,WL-6 workload_exceptions
+{% if hkc_longhorn_enabled %}
+check default-storage-encrypted SEC-8 default_storage_encrypted
+{% if hkc_longhorn_backup | length > 0 %}
+check volume-backups-scheduled DR-3 volume_backups_scheduled
+{% else %}
+check volume-backups-scheduled DR-3 operator "No backup target for volumes (hkc_longhorn_backup); volume backups are the operator's"
+{% endif %}
+{% endif %}
+check etcd-snapshot-schedule DR-1 rke2_config_has "etcd-snapshot-schedule-cron: \"{{ hkc_etcd_snapshot_schedule }}\"" "etcd-snapshot-retention: {{ hkc_etcd_snapshot_retention }}"
+{% if hkc_etcd_s3 | length > 0 %}
+check etcd-snapshots-off-node DR-2 rke2_config_has "etcd-s3: true" "etcd-s3-config-secret: hkc-etcd-s3"
+{% else %}
+check etcd-snapshots-off-node DR-2 operator "No S3 target for etcd snapshots (hkc_etcd_s3); copies off the nodes are the operator's"
+{% endif %}
+check audit-policy-hkc LOG-1 audit_policy_is_hkc
+check audit-log-rotation LOG-2 audit_log_rotation
+{% if hkc_log_destination | length > 0 %}
+check log-sender-running LOG-3 log_sender_running
+{% else %}
+check log-sender-running LOG-3 operator "No log destination (hkc_log_destination); sending logs off the cluster is the operator's"
+{% endif %}
+{% if hkc_tetragon_enabled %}
+# LOG-5, LOG-6: Tetragon (documentation/runtime-detection.md).
+# shellcheck disable=SC2329 # called through check
+tetragon_pod() {
+  # This node's Tetragon pod. RKE2 names the node after the host.
+  k -n kube-system get pods -l app.kubernetes.io/name=tetragon \
+    --field-selector "spec.nodeName=$(uname -n | tr '[:upper:]' '[:lower:]')" \
+    -o jsonpath='{.items[0].metadata.name}'
+}
+# shellcheck disable=SC2329 # called through check
+tetragon_on_every_node() {
+  local want got
+  k -n kube-system rollout status daemonset/tetragon --timeout=120s || return 1
+  want=$(k get nodes --no-headers | wc -l)
+  got=$(k -n kube-system get daemonset tetragon -o jsonpath='{.status.numberReady}')
+  echo "ready on $got of $want nodes"
+  [ "$got" = "$want" ]
+}
+# shellcheck disable=SC2329 # called through check
+tetragon_writes_export() {
+  # The export file exists, is root's only and is being written: a command
+  # run in this node's Tetragon pod is an event, so the file must change.
+  local f=/var/log/tetragon/tetragon.log pod start
+  pod=$(tetragon_pod)
+  [ -n "$pod" ] || { echo "no Tetragon pod on this node"; return 1; }
+  [ -f "$f" ] || { echo "$f is missing"; return 1; }
+  [ "$(stat -c %a "$f")" = 600 ] || { echo "$f has mode $(stat -c %a "$f"), want 600"; return 1; }
+  start=$(date +%s)
+  k -n kube-system exec "$pod" -c tetragon -- tetra version >/dev/null 2>&1 || true
+  for _ in $(seq 30); do
+    if [ "$(stat -c %Y "$f")" -ge "$start" ]; then stat -c '%n: %s bytes, changed %y' "$f"; return 0; fi
+    sleep 1
+  done
+  echo "$f not written since $(date -d "@$start")"
+  return 1
+}
+# shellcheck disable=SC2329 # called through check
+tetragon_rules_loaded() {
+  # Every HKC rule is loaded and enabled in this node's agent. tetra prints
+  # its JSON on stderr.
+  local pod out
+  pod=$(tetragon_pod)
+  [ -n "$pod" ] || { echo "no Tetragon pod on this node"; return 1; }
+  # A rule changed a moment ago may still be loading.
+  for _ in $(seq 12); do
+    out=$(tetragon_rule_states "$(k -n kube-system exec "$pod" -c tetragon -- tetra tracingpolicy list -o json 2>&1)") \
+      && { echo "$out"; return 0; }
+    sleep 5
+  done
+  echo "$out"
+  return 1
+}
+# shellcheck disable=SC2329 # called through check
+tetragon_rule_states() {
+  python3 -I - "$1" <<'PY'
+import json, sys
+lines = [l for l in sys.argv[1].splitlines() if l.startswith("{")]
+if not lines:
+    print(f"no answer from tetra: {sys.argv[1]}")
+    sys.exit(1)
+policies = {p.get("name"): p for p in json.loads(lines[-1]).get("policies", [])}
+bad = 0
+for name in ("hkc-sensitive-files", "hkc-metadata-access", "hkc-privilege-change"):
+    p = policies.get(name)
+    state = p.get("state", "TP_STATE_UNKNOWN") if p else "missing"
+    p = p or {}
+    print(f"{name}: {state} {p.get('error', '')}".rstrip())
+    bad |= state != "TP_STATE_ENABLED"
+sys.exit(bad)
+PY
+}
+check tetragon-on-every-node LOG-5 tetragon_on_every_node
+check tetragon-writes-export LOG-5 tetragon_writes_export
+check tetragon-rules-loaded LOG-6 tetragon_rules_loaded
+{% endif %}
+
+# --- Supply chain --------------------------------------------------
+# shellcheck disable=SC2329 # called through check
+registry_allowlist_enforced() {
+  # SC-1: the allowlist policy exists and its binding denies.
+  local actions allowed
+  actions=$(k get validatingadmissionpolicybinding hkc-image-registries -o jsonpath='{.spec.validationActions}') || return 1
+  allowed=$(k get validatingadmissionpolicy hkc-image-registries \
+    -o jsonpath='{.spec.variables[?(@.name=="allowed")].expression}') || return 1
+  echo "allowed: $allowed; actions: $actions"
+  [ "$actions" = '["Deny"]' ]
+}
+# shellcheck disable=SC2329 # called through check
+signature_checks() {
+  # SC-2: policy-controller runs. Which namespaces it checks is the
+  # operator's choice; none labelled means "the operator's".
+  local ns policies
+  k -n cosign-system rollout status deployment/policy-controller-webhook --timeout=60s >/dev/null \
+    || { echo "policy-controller is not running"; return 1; }
+  ns=$(k get namespaces -l policy.sigstore.dev/include=true -o jsonpath='{.items[*].metadata.name}')
+  policies=$(k get clusterimagepolicies.policy.sigstore.dev -o jsonpath='{.items[*].metadata.name}')
+  echo "namespaces checked: ${ns:-none}; policies: ${policies:-none}"
+  [ -n "$ns" ] || return 3
+}
+# shellcheck disable=SC2329 # called through check
+vulnerability_scanning() {
+  # SC-5: the operator and its Trivy server run; the findings are reported
+  # in the audit report, not judged here.
+  local w
+  for w in deployment/trivy-operator statefulset/trivy-server; do
+    k -n trivy-system rollout status "$w" --timeout=60s >/dev/null || { echo "$w is not ready"; return 1; }
+  done
+  echo "$(k get vulnerabilityreports.aquasecurity.github.io -A --no-headers 2>/dev/null | wc -l) vulnerability reports"
+}
+check image-registry-allowlist SC-1 registry_allowlist_enforced
+{% if hkc_policy_controller_enabled %}
+check image-signatures SC-2 signature_checks
+{% else %}
+check image-signatures SC-2 operator "policy-controller is off (hkc_policy_controller_enabled); signature checks are the operator's"
+{% endif %}
+{% if hkc_trivy_enabled %}
+check vulnerability-scanning SC-5 vulnerability_scanning
+{% else %}
+check vulnerability-scanning SC-5 operator "Trivy Operator is off (hkc_trivy_enabled); vulnerability scanning is the operator's"
+{% endif %}
+{% if hkc_rancher_enabled %}
+# Rancher, the optional management UI (documentation/rancher.md).
+# shellcheck disable=SC2329 # called through check
+rancher_running() {
+  # Rancher and its webhook are ready. The API server calls the webhook on
+  # many requests, so an unready webhook stops them.
+  k -n cattle-system rollout status deployment/rancher --timeout=120s &&
+    k -n cattle-system rollout status deployment/rancher-webhook --timeout=120s
+}
+# shellcheck disable=SC2329 # called through check
+rancher_serves_operator_cert() {
+  # NET-6: Traefik on this node serves the operator's certificate for
+  # Rancher's name and it does not expire within 30 days.
+  local ip want got crt
+  ip=$(k get node "$(uname -n | tr '[:upper:]' '[:lower:]')" \
+    -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' | awk '{print $1}')
+  crt=$(k -n cattle-system get secret tls-rancher-ingress -o jsonpath='{.data.tls\.crt}' | base64 -d)
+  want=$(openssl x509 -noout -fingerprint -sha256 <<<"$crt" 2>/dev/null)
+  got=$(openssl s_client -connect "$ip:443" -servername {{ hkc_rancher_hostname | quote }} </dev/null 2>/dev/null |
+    openssl x509 -noout -fingerprint -sha256 2>/dev/null)
+  echo "served on $ip: ${got:-nothing}; operator's: ${want:-missing}"
+  [ -n "$want" ] && [ "$got" = "$want" ] || return 1
+  openssl x509 -noout -checkend $((30 * 86400)) <<<"$crt" >/dev/null ||
+    { echo "expires $(openssl x509 -noout -enddate <<<"$crt")"; return 1; }
+}
+# shellcheck disable=SC2329 # called through check
+rancher_requires_sign_in() {
+  # NET-9: Rancher's APIs answer 401 to a request without credentials. Asked
+  # at Rancher's service directly, past Traefik's source filter. Rancher
+  # redirects plain HTTP unless the request says it came in over HTTPS, as
+  # Traefik's requests do.
+  local ip path code bad=0
+  ip=$(k -n cattle-system get service rancher -o jsonpath='{.spec.clusterIP}')
+  for path in /v3/users /v1/management.cattle.io.users /k8s/clusters/local/api/v1/secrets; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H {{ ('Host: ' + hkc_rancher_hostname) | quote }} -H 'X-Forwarded-Proto: https' "http://$ip$path")
+    echo "$path: HTTP $code"
+    [ "$code" = 401 ] || bad=1
+  done
+  return "$bad"
+}
+# shellcheck disable=SC2329 # called through check
+rancher_setting() { k get settings.management.cattle.io "$1" -o jsonpath='{.value}'; }
+# shellcheck disable=SC2329 # called through check
+rancher_nothing_leaves() {
+  # NET-2: Rancher's network rules are in force (no destination
+  # outside the cluster), the UI is served locally and the chart repositories
+  # come from Rancher's image.
+  local ui catalog
+  cilium_policies_valid hkc-rancher hkc-rancher-ingress || return 1
+  ui=$(rancher_setting ui-offline-preferred)
+  catalog=$(rancher_setting system-catalog)
+  echo "ui-offline-preferred=$ui system-catalog=$catalog"
+  [ "$ui" = true ] && [ "$catalog" = bundled ]
+}
+# shellcheck disable=SC2329 # called through check
+rancher_pod_security() {
+  # WL-1, WL-2: each Rancher namespace runs at its published level; no
+  # label means the cluster's default, restricted.
+  local ns want got bad=0
+  while read -r ns want; do
+    got=$(k get namespace "$ns" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}' 2>/dev/null)
+    echo "$ns: ${got:-restricted (default)}, published: $want"
+    [ "${got:-restricted}" = "$want" ] || bad=1
+  done <<'NS'
+{% for ns, level in hkc_rancher_namespaces.items() %}
+{{ ns }} {{ level }}
+{% endfor %}
+NS
+  return "$bad"
+}
+# shellcheck disable=SC2329 # called through check
+rancher_upgrades_with_role() {
+  # UPD-3: Rancher does not manage this cluster's RKE2 version and runs
+  # no system-upgrade-controller.
+  local vm suc
+  vm=$(rancher_setting imported-cluster-version-management)
+  suc=$(k -n cattle-system get deployment system-upgrade-controller -o name 2>/dev/null)
+  echo "imported-cluster-version-management=$vm ${suc:+found $suc}"
+  [ "$vm" = false ] && [ -z "$suc" ]
+}
+# shellcheck disable=SC2329 # called through check
+rancher_sign_in() {
+  # IAM-1: people sign in to Rancher through an identity provider, not with
+  # Rancher's local passwords. Connecting one is the operator's.
+  local others
+  others=$(k get authconfigs.management.cattle.io \
+    -o jsonpath='{range .items[?(@.enabled==true)]}{.metadata.name}{"\n"}{end}' | grep -vx local | paste -sd' ')
+  [ -n "$others" ] && { echo "Rancher signs people in through: $others"; return 0; }
+  echo "Rancher signs people in with its local passwords only; connect it to the identity provider"
+  return 3
+}
+# shellcheck disable=SC2329 # called through check
+rancher_audit_log() {
+  # LOG-1: Rancher writes its API audit log and the sidecar passes it to
+  # the container log the log sender reads.
+  local spec
+  spec=$(k -n cattle-system get deployment rancher \
+    -o jsonpath='{range .spec.template.spec.containers[*]}{.name}={.env[?(@.name=="AUDIT_LOG_ENABLED")].value} {end}')
+  echo "$spec"
+  grep -q 'rancher=true' <<<"$spec" && grep -q 'rancher-audit-log=' <<<"$spec"
+}
+check rancher-running NET-9 rancher_running
+check rancher-serves-operator-cert NET-6 rancher_serves_operator_cert
+check rancher-requires-sign-in NET-9 rancher_requires_sign_in
+check rancher-nothing-leaves NET-2 rancher_nothing_leaves
+check rancher-pod-security WL-1,WL-2 rancher_pod_security
+check rancher-upgrades-with-role UPD-3 rancher_upgrades_with_role
+check rancher-sign-in IAM-1 rancher_sign_in
+check rancher-audit-log LOG-1 rancher_audit_log
+{% endif %}
+check apiserver-refuses-anonymous CP-2 apiserver_refuses_anonymous
+check apiserver-admission-plugins CP-4,NET-7 apiserver_has --enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs
+check apiserver-tls-min-version CP-5 apiserver_has --tls-min-version=VersionTLS12
+{% endif %}
+check kubelet-ensure-secret-pulled-images CP-4 kubelet_keeps_pull_check
+check kubelet-seccomp-default NODE-8 kubelet_has --seccomp-default=true
+check kubelet-pod-max-pids NODE-7 kubelet_has --pod-max-pids={{ hkc_kubelet_pod_max_pids }}
+check old-images-removed UPD-4 kubelet_has --image-gc-high-threshold={{ hkc_kubelet_image_gc_high }} --image-gc-low-threshold={{ hkc_kubelet_image_gc_low }}
+check old-snapshots-removed UPD-4 snapper_cleans_up
+check kubelet-tls-min-version CP-5 kubelet_has --tls-min-version=VersionTLS12
+check kubelet-tls-ciphers CP-5,NODE-7 kubelet_has --tls-cipher-suites={{ hkc_tls_cipher_suites | join(',') }}
+[ "$json" = 1 ] && report
+exit "$failed"

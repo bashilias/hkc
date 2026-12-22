@@ -1,0 +1,120 @@
+# Managed by HKC. The API server's audit policy (LOG-1); reasons in
+# documentation/logging.md. The first rule that
+# matches a request decides its level. RKE2's own policy logs nothing.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+# RequestReceived only repeats what the later stages record.
+omitStages:
+  - RequestReceived
+# Server-side apply bookkeeping: large and says nothing about who did what.
+omitManagedFields: true
+rules:
+  # Health and version queries by signed-in components: frequent and empty.
+  # Requests that fail to sign in fall through to the last rule.
+  - level: None
+    userGroups: ["system:authenticated"]
+    nonResourceURLs:
+      - "/healthz*"
+      - "/livez*"
+      - "/readyz*"
+      - "/version"
+  # Leader election and events: written every few seconds by every
+  # controller. Deleting them is still recorded.
+  - level: None
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    resources:
+      - group: "coordination.k8s.io"
+        resources: ["leases"]
+      - group: ""
+        resources: ["events"]
+      - group: "events.k8s.io"
+        resources: ["events"]
+  # Kubelets reporting the state of their node and pods.
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["update", "patch"]
+    resources:
+      - group: ""
+        resources: ["nodes/status", "pods/status"]
+  # Secrets, service account tokens and token reviews: who and when, never
+  # the content. A TokenReview's request holds the token it checks.
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["secrets", "serviceaccounts/token"]
+      - group: "authentication.k8s.io"
+        resources: ["tokenreviews"]
+  # Sign-in: who the API server took the caller for (kubectl auth whoami).
+  - level: RequestResponse
+    resources:
+      - group: "authentication.k8s.io"
+        resources: ["selfsubjectreviews"]
+  # Reads by the control plane, the nodes and RKE2's own components: constant
+  # and expected. Their reads of Secrets are still recorded above.
+  - level: None
+    verbs: ["get", "list", "watch"]
+    users:
+      - "system:kube-controller-manager"
+      - "system:kube-scheduler"
+      - "system:kube-proxy"
+      - "system:apiserver"
+  # A rule with both users and userGroups needs both to match, so the groups
+  # have a rule of their own.
+  - level: None
+    verbs: ["get", "list", "watch"]
+    userGroups:
+      - "system:nodes"
+      - "system:serviceaccounts:kube-system"
+  # ConfigMaps: metadata only, like Secrets; operators put credentials in
+  # them too often.
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: ["configmaps"]
+  # A shell or command in a container: the command is in the request URI.
+  - level: Request
+    resources:
+      - group: ""
+        resources: ["pods/exec", "pods/attach", "pods/portforward"]
+  # Changes to pods, namespaces (pod security labels), access rights,
+  # admission policies and new credentials: in full.
+  - level: RequestResponse
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+    resources:
+      - group: ""
+        resources: ["pods", "pods/ephemeralcontainers", "pods/binding", "pods/eviction", "namespaces"]
+      - group: "rbac.authorization.k8s.io"
+      - group: "admissionregistration.k8s.io"
+      - group: "certificates.k8s.io"
+        resources: ["certificatesigningrequests", "certificatesigningrequests/approval"]
+  # Changes to what is logged, sent and allowed: the log sender's chart and
+  # every chart's settings (Cilium, Traefik, the log sender), network rules,
+  # runtime detection rules, API extensions, service accounts and workloads.
+  # The request is enough; the response repeats it.
+  - level: Request
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+    resources:
+      - group: "helm.cattle.io"
+        resources: ["helmchartconfigs"]
+      - group: "helm.cattle.io"
+        resources: ["helmcharts"]
+        resourceNames: ["fluent-bit"]
+      - group: "networking.k8s.io"
+        resources: ["networkpolicies"]
+      - group: "cilium.io"
+        resources:
+          - "ciliumnetworkpolicies"
+          - "ciliumclusterwidenetworkpolicies"
+          - "tracingpolicies"
+          - "tracingpoliciesnamespaced"
+      - group: "apiregistration.k8s.io"
+        resources: ["apiservices"]
+      - group: ""
+        resources: ["serviceaccounts"]
+      - group: "apps"
+        resources: ["deployments", "daemonsets", "statefulsets", "replicasets"]
+      - group: "batch"
+        resources: ["jobs", "cronjobs"]
+  # Everything else, including other reads and requests that fail to sign in:
+  # who, what and when.
+  - level: Metadata

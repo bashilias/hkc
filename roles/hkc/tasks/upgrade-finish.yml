@@ -1,0 +1,46 @@
+---
+# Puts a node an upgrade drained back into service: at the end of
+# upgrade.yml, or on a later run when the upgrade stopped after the drain
+# (rke2.yml, "Finish an upgrade that stopped halfway"). Expects
+# hkc_upgrade_node, the node's name from uname -n.
+
+- name: Wait until the node is ready
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - wait
+      - --for=condition=Ready
+      - node/{{ hkc_upgrade_node.stdout }}
+      - --timeout=30s
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  register: hkc_upgrade_finish_ready
+  until: hkc_upgrade_finish_ready.rc == 0
+  retries: 40
+  delay: 15
+  changed_when: false
+
+- name: Uncordon the node
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - uncordon
+      - "{{ hkc_upgrade_node.stdout }}"
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  changed_when: true
+
+- name: Remove the upgrade's mark from the node
+  ansible.builtin.command:
+    argv:
+      - "{{ hkc_rke2_kubectl }}"
+      - --kubeconfig
+      - "{{ hkc_rke2_kubeconfig }}"
+      - label
+      - node
+      - "{{ hkc_upgrade_node.stdout }}"
+      - hkc/upgrade-cordoned-
+  delegate_to: "{{ hkc_rke2_first_server }}"
+  changed_when: true

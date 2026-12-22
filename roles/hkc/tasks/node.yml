@@ -1,0 +1,123 @@
+---
+# NODE-1, NODE-2: refuse a node that is not a read-only SUSE system with
+# SELinux enforcing. The role checks these and never changes them.
+
+- name: Read /etc/os-release
+  ansible.builtin.slurp:
+    src: /etc/os-release
+  register: hkc_node_os_release
+
+- name: Note the operating system
+  ansible.builtin.set_fact:
+    hkc_node_os_id: >-
+      {{ hkc_node_os_release.content | b64decode | regex_search('(?m)^ID="?([^"\n]+)"?$', '\1')
+         | default(['unknown'], true) | first }}
+
+- name: Check that this is a supported operating system
+  ansible.builtin.assert:
+    that: hkc_node_os_id in hkc_node_supported_os
+    fail_msg: "HKC supports {{ hkc_node_supported_os | join(', ') }}, found {{ hkc_node_os_id }}."
+
+# With more than one node the host firewall must know the node network,
+# or a joining node cannot reach the first server.
+- name: Check the cluster's layout
+  ansible.builtin.assert:
+    that:
+      - groups['hkc_servers'] | length > 0
+      - (hkc_cluster_nodes | length == 1) or (hkc_node_cidrs | length > 0)
+    fail_msg: >-
+      Put at least one host in hkc_servers. With more than one node, set
+      hkc_node_cidrs to the networks the nodes reach each other on.
+    quiet: true
+
+# Unquoted, YAML reads 1.37 as a number and 1.40 as 1.4: the comparison with
+# the installed version would then never match.
+- name: Check the RKE2 version setting
+  ansible.builtin.assert:
+    that:
+      - hkc_rke2_minor is string
+      - hkc_rke2_minor is match('^[0-9]+[.][0-9]+$')
+      - not hkc_rancher_enabled or hkc_rke2_minor is version(hkc_rancher_kube_below, '<')
+    fail_msg: >-
+      Set hkc_rke2_minor to a quoted minor version such as "1.37". With Rancher
+      on it must be below {{ hkc_rancher_kube_below }}, the first Kubernetes
+      version Rancher {{ hkc_rancher_version }} does not support.
+    quiet: true
+
+- name: Read the mount options of the system partition
+  ansible.builtin.command: findmnt --noheadings --output OPTIONS /
+  register: hkc_node_root_mount
+  changed_when: false
+
+- name: Check that the system partition is read-only
+  ansible.builtin.assert:
+    that: "'ro' in hkc_node_root_mount.stdout.split(',')"
+    fail_msg: "/ is mounted read-write; HKC expects a transactional system."
+
+- name: Read the SELinux mode
+  ansible.builtin.command: getenforce
+  register: hkc_node_selinux_mode
+  changed_when: false
+
+- name: Check that SELinux is enforcing
+  ansible.builtin.assert:
+    that: hkc_node_selinux_mode.stdout == 'Enforcing'
+    fail_msg: "SELinux is {{ hkc_node_selinux_mode.stdout }}; HKC requires Enforcing."
+
+# NODE-10: the role turns off root login and password login over SSH. Check
+# first that Ansible itself connects as a named user with a key, so the role
+# cannot lock out the session that runs it.
+- name: Read the SSH user Ansible connects as
+  ansible.builtin.shell: |
+    set -o pipefail
+    id -un
+    test -s ~/.ssh/authorized_keys && echo key || echo no-key
+  args:
+    executable: /bin/bash
+  become: false
+  register: hkc_node_login
+  changed_when: false
+
+- name: Check that Ansible connects as a named admin user with a key
+  ansible.builtin.assert:
+    that:
+      - hkc_node_login.stdout_lines[0] != 'root'
+      - hkc_node_login.stdout_lines[1] == 'key'
+    fail_msg: >-
+      Ansible connects as {{ hkc_node_login.stdout_lines[0] }}
+      ({{ hkc_node_login.stdout_lines[1] }}). HKC turns off root and password
+      login over SSH (NODE-10): connect as a named admin user with an SSH key
+      and sudo.
+
+# NODE-9: the host firewall only lets administration networks reach SSH. Check
+# that Ansible's own connection comes from one of them, so the role cannot lock
+# itself out.
+- name: Check that administration networks are set
+  ansible.builtin.assert:
+    that: hkc_admin_cidrs | length > 0
+    fail_msg: >-
+      Set hkc_admin_cidrs to the networks administrators connect from. The host
+      firewall allows SSH and the Kubernetes API only from there (NODE-9).
+
+- name: Check that Ansible connects from an administration network
+  ansible.builtin.command:
+    argv: "{{ ['python3', '-I', '-c', hkc_node_source_check] + hkc_admin_cidrs }}"
+  vars:
+    hkc_node_source_check: |
+      import ipaddress, os, sys
+      client = ipaddress.ip_address(os.environ["SSH_CLIENT"].split()[0])
+      nets = [ipaddress.ip_network(n, strict=False) for n in sys.argv[1:]]
+      print(client)
+      sys.exit(0 if any(client in n for n in nets) else 1)
+  become: false
+  register: hkc_node_admin_source
+  changed_when: false
+  failed_when: false
+
+- name: Refuse to continue if the firewall would lock Ansible out
+  ansible.builtin.assert:
+    that: hkc_node_admin_source.rc == 0
+    fail_msg: >-
+      Ansible connects from {{ hkc_node_admin_source.stdout | default('an unknown address') }},
+      which is not in hkc_admin_cidrs ({{ hkc_admin_cidrs | join(', ') }}). The host
+      firewall would lock it out (NODE-9).

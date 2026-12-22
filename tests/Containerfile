@@ -1,0 +1,6 @@
+# Tools for lint and the VM test. Packages only from openSUSE's repositories.
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+RUN zypper --non-interactive install --no-recommends \
+      ansible ansible-lint python313-yamllint ShellCheck zizmor gpg2 \
+      qemu-x86 qemu-tools ovmf xorriso openssh-clients curl xz \
+    && zypper clean --all

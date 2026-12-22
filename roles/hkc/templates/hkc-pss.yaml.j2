@@ -1,0 +1,24 @@
+# Managed by HKC. Pod security admission (WL-1, WL-2); reasons in
+# documentation/hardening.md. RKE2's own file for the CIS profile, with one
+# change: only HKC's system namespaces are exempt.
+apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+  - name: PodSecurity
+    configuration:
+      apiVersion: pod-security.admission.config.k8s.io/v1
+      kind: PodSecurityConfiguration
+      defaults:
+        enforce: "restricted"
+        enforce-version: "latest"
+        audit: "restricted"
+        audit-version: "latest"
+        warn: "restricted"
+        warn-version: "latest"
+      exemptions:
+        usernames: []
+        runtimeClasses: []
+        namespaces:
+{% for ns in hkc_system_namespaces %}
+          - "{{ ns }}"
+{% endfor %}

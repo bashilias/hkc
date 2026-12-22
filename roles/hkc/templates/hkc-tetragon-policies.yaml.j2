@@ -1,0 +1,182 @@
+# Managed by HKC. Tetragon's starting rules (LOG-6); reasons in
+# documentation/runtime-detection.md. Every rule only observes: no enforcement
+# and no kill action, so a rule cannot break a workload. podSelector {} limits
+# each rule to processes in pods; the node's own processes are not watched.
+# RKE2 applies this file once Tetragon's resource types exist. New processes
+# in containers need no rule: Tetragon reports every exec by default.
+---
+# Reads of service account tokens and of the password hashes.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: hkc-sensitive-files
+spec:
+  podSelector: {}
+  kprobes:
+    # Every read or write passes this hook, whatever system call made it.
+    - call: security_file_permission
+      syscall: false
+      message: "HKC: sensitive file read in a pod"
+      tags: ["observability.filesystem", "hkc.log-6"]
+      args:
+        - index: 0
+          type: file
+        - index: 1
+          type: int
+      selectors:
+        # Kubernetes mounts the token here; in images where /var/run links
+        # to /run the path seen is the second one. 4 is MAY_READ.
+        - matchArgs:
+            - index: 0
+              operator: Prefix
+              values:
+                - /var/run/secrets/kubernetes.io/serviceaccount/
+                - /run/secrets/kubernetes.io/serviceaccount/
+            - index: 1
+              operator: Mask
+              values: ["4"]
+          # One event per thread and file per minute: programs that use the
+          # Kubernetes API re-read their token about once a minute.
+          matchActions:
+            - action: Post
+              rateLimit: 1m
+        - matchArgs:
+            - index: 0
+              operator: Equal
+              values:
+                - /etc/shadow
+                - /etc/gshadow
+          matchActions:
+            - action: Post
+              rateLimit: 1m
+---
+# Connections to cloud metadata services (the same addresses as NET-4). The
+# network rule blocks them; this records who tried.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: hkc-metadata-access
+spec:
+  podSelector: {}
+  kprobes:
+    - call: tcp_connect
+      syscall: false
+      message: "HKC: connection to a cloud metadata address from a pod"
+      tags: ["hkc.log-6"]
+      args:
+        - index: 0
+          type: sock
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: DAddr
+              values:
+{% for cidr in hkc_net_metadata_cidrs %}
+                - "{{ cidr }}"
+{% endfor %}
+---
+# Privilege changes: setuid and setgid calls to root, capability changes that
+# add capabilities and user namespaces created by unprivileged processes.
+# Based on Tetragon's policy library (privileges-raise.yaml, v1.8.0). The ID
+# changes hook the system calls themselves, as Tetragon's example
+# process.credentials.changes.at.syscalls.yaml does and have no rate limit:
+# with Tetragon 1.8.0 a rateLimit on them dropped the first setuid(0) of a new
+# process (VM test, 2026-12-21). Pods rarely ask for root's ID, so every call
+# is reported.
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicy
+metadata:
+  name: hkc-privilege-change
+spec:
+  podSelector: {}
+  kprobes:
+    - call: security_capset
+      syscall: false
+      message: "HKC: process in a pod changed its capabilities"
+      tags: ["observability.privilege_escalation", "hkc.log-6"]
+      args:
+        - index: 0
+          type: nop
+        - index: 1
+          type: cred
+        - index: 2
+          type: cap_effective
+        - index: 3
+          type: cap_inheritable
+        - index: 4
+          type: cap_permitted
+      selectors:
+{% for index in [2, 3, 4] %}
+        - matchArgs:
+            - index: {{ index }}
+              operator: NotEqual
+              values: ["0"]
+          matchActions:
+            - action: Post
+              rateLimit: 1m
+{% endfor %}
+    - call: create_user_ns
+      syscall: false
+      message: "HKC: unprivileged process in a pod created a user namespace"
+      tags: ["observability.privilege_escalation", "hkc.log-6"]
+      args:
+        - index: 0
+          type: nop
+      selectors:
+        - matchCapabilities:
+            - type: Effective
+              operator: NotIn
+              values: ["CAP_SYS_ADMIN"]
+{% for call in ['sys_setuid', 'sys_setgid', 'sys_setfsuid', 'sys_setfsgid'] %}
+    - call: {{ call }}
+      syscall: true
+      message: "HKC: process in a pod asked for root's user or group ID"
+      tags: ["observability.privilege_escalation", "hkc.log-6"]
+      args:
+        - index: 0
+          type: int
+      selectors:
+        - matchArgs:
+            - index: 0
+              operator: Equal
+              values: ["0"]
+{% endfor %}
+{% for call in ['sys_setreuid', 'sys_setregid'] %}
+    - call: {{ call }}
+      syscall: true
+      message: "HKC: process in a pod asked for root's user or group ID"
+      tags: ["observability.privilege_escalation", "hkc.log-6"]
+      args:
+        - index: 0
+          type: int
+        - index: 1
+          type: int
+      selectors:
+{% for index in [0, 1] %}
+        - matchArgs:
+            - index: {{ index }}
+              operator: Equal
+              values: ["0"]
+{% endfor %}
+{% endfor %}
+{% for call in ['sys_setresuid', 'sys_setresgid'] %}
+    - call: {{ call }}
+      syscall: true
+      message: "HKC: process in a pod asked for root's user or group ID"
+      tags: ["observability.privilege_escalation", "hkc.log-6"]
+      args:
+        - index: 0
+          type: int
+        - index: 1
+          type: int
+        - index: 2
+          type: int
+      selectors:
+        # The effective and saved IDs, as in Tetragon's library policy.
+{% for index in [1, 2] %}
+        - matchArgs:
+            - index: {{ index }}
+              operator: Equal
+              values: ["0"]
+{% endfor %}
+{% endfor %}

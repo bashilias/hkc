@@ -1,0 +1,153 @@
+# Managed by HKC. Rancher, the management UI; reasons in
+# documentation/rancher.md.
+{% include 'hkc-rancher-namespaces.yaml.j2' %}
+---
+# SC-4: the pinned, checksum-verified chart, handed over inline.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: rancher
+  namespace: kube-system
+spec:
+  targetNamespace: cattle-system
+  chartContent: {{ hkc_rancher_chart.content }}
+  valuesContent: |-
+    hostname: {{ hkc_rancher_hostname }}
+    replicas: {{ hkc_rancher_replicas | int }}
+    podDisruptionBudget:
+      enabled: true
+      maxUnavailable: 1
+    # The operator's certificate, from the Secret the role stores.
+    # Traefik terminates TLS; no cert-manager.
+    ingress:
+      tls:
+        source: secret
+        secretName: tls-rancher-ingress
+      # Only hkc_rancher_source_cidrs reach Rancher through Traefik.
+      extraAnnotations:
+        traefik.ingress.kubernetes.io/router.middlewares: cattle-system-hkc-rancher-source@kubernetescrd
+    privateCA: {{ (hkc_rancher_tls.ca is defined) | lower }}
+    # SC-3: the images the chart names, by digest. Rancher picks the images
+    # of what it installs later (webhook, Fleet, Turtles) itself.
+    image:
+      repository: rancher/rancher-server
+      tag: "v{{ hkc_rancher_version }}@{{ hkc_rancher_image_digest }}"
+    assetsImage:
+      repository: rancher/rancher-assets
+      tag: "{{ hkc_rancher_assets_image_tag }}"
+    postDelete:
+      image:
+        repository: rancher/shell
+        tag: "{{ hkc_rancher_shell_image_tag }}"
+    preUpgrade:
+      image:
+        repository: rancher/shell
+        tag: "{{ hkc_rancher_shell_image_tag }}"
+    # Rancher's own API audit log, metadata only, to the sidecar's
+    # standard output, where the log sender (LOG-3) reads container logs.
+    auditLog:
+      enabled: true
+      level: 0
+      destination: sidecar
+      image:
+        repository: rancher/mirrored-bci-micro
+        tag: "{{ hkc_rancher_audit_image_tag }}"
+    # Chart repositories from the copy in rancher-assets; no clone of
+    # git.rancher.io.
+    useBundledSystemChart: true
+    # Settings as environment variables: Rancher marks them "source: env" and
+    # refuses changes through its API.
+    extraEnv:
+      # Links and agents point at the one name the certificate is for.
+      - name: CATTLE_SERVER_URL
+        value: "https://{{ hkc_rancher_hostname }}"
+      # The browser loads the UI from Rancher, not releases.rancher.com.
+      - name: CATTLE_UI_OFFLINE_PREFERRED
+        value: "true"
+      # RKE2 upgrades stay with the role; no system-upgrade-controller.
+      - name: CATTLE_IMPORTED_CLUSTER_VERSION_MANAGEMENT
+        value: "false"
+---
+# Traefik passes requests for Rancher's hostname only from these
+# networks. Others get 403 and never reach Rancher, /version included.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: hkc-rancher-source
+  namespace: cattle-system
+spec:
+  ipAllowList:
+    sourceRange:
+{% for cidr in hkc_rancher_source_cidrs %}
+      - "{{ cidr }}"
+{% endfor %}
+---
+# NET-2: on top of the default deny, Rancher's pods talk to the API
+# server and to each other and nothing else. The API server calls Rancher's
+# webhooks and its extension API (port 6666); the local node runs the health
+# probes. Nothing outside the cluster: nothing can phone home.
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-rancher
+spec:
+  description: "HKC: Rancher's namespaces talk to the API server and each other only"
+  endpointSelector:
+    matchExpressions:
+      - key: k8s:io.kubernetes.pod.namespace
+        operator: In
+        values:
+{% for ns in hkc_rancher_namespaces %}
+          - "{{ ns }}"
+{% endfor %}
+  ingress:
+    # remote-node: an API server on another node reaches the pod from that
+    # node's tunnel address, which Cilium labels remote-node, not
+    # kube-apiserver. Outside the platform namespaces pods cannot use the
+    # host network (pod security): from there come the nodes' own
+    # processes and platform pods only.
+    - fromEntities:
+        - host
+        - kube-apiserver
+        - remote-node
+    - fromEndpoints:
+        - matchExpressions:
+            - key: k8s:io.kubernetes.pod.namespace
+              operator: In
+              values:
+{% for ns in hkc_rancher_namespaces %}
+                - "{{ ns }}"
+{% endfor %}
+  egress:
+    - toEntities:
+        - kube-apiserver
+    - toEndpoints:
+        - matchExpressions:
+            - key: k8s:io.kubernetes.pod.namespace
+              operator: In
+              values:
+{% for ns in hkc_rancher_namespaces %}
+                - "{{ ns }}"
+{% endfor %}
+---
+# Traefik reaches the Rancher pods on their HTTP port; TLS ends at
+# Traefik and pod traffic between nodes is encrypted by WireGuard (NET-5).
+apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: hkc-rancher-ingress
+spec:
+  description: "HKC: Traefik reaches Rancher on port 80"
+  endpointSelector:
+    matchLabels:
+      k8s:io.kubernetes.pod.namespace: cattle-system
+      k8s:app: rancher
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:app.kubernetes.io/name: rke2-traefik
+      toPorts:
+        - ports:
+            - port: "80"
+              protocol: TCP

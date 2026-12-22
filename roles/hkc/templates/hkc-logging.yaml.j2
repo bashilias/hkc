@@ -1,0 +1,256 @@
+# Managed by HKC. The log sender (LOG-3, LOG-4); reasons in
+# documentation/logging.md.
+{% set d = hkc_log_destination %}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hkc-logging
+  labels:
+    # Fluent Bit reads log files on the node (hostPath), which pod
+    # security allows only at "privileged".
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+# SC-4: the chart is the pinned, checksum-verified file, handed over inline.
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: fluent-bit
+  namespace: kube-system
+spec:
+  targetNamespace: hkc-logging
+  chartContent: {{ hkc_log_chart.content }}
+  valuesContent: |-
+    kind: DaemonSet
+    image:
+      repository: {{ hkc_log_image_repository }}
+      tag: "{{ hkc_log_image_tag }}"
+      digest: "{{ hkc_log_image_digest }}"
+    testFramework:
+      enabled: false
+    # Fluent Bit takes Kubernetes names from the log file names, so it needs
+    # no access to the Kubernetes API and gets no token.
+    serviceAccount:
+      create: true
+      automountServiceAccountToken: false
+    rbac:
+      create: false
+    # Every node, servers with taints included: the audit log is on servers.
+    tolerations:
+      - operator: Exists
+    podSecurityContext:
+      seccompProfile:
+        type: RuntimeDefault
+      # SELinux keeps containers away from the node's log files. spc_t is the
+      # type privileged containers get; the container itself stays
+      # unprivileged, without capabilities, on a read-only file system.
+      seLinuxOptions:
+        type: spc_t
+    securityContext:
+      # Root reads the root-owned log files without any capability.
+      runAsUser: 0
+      runAsGroup: 0
+      runAsNonRoot: false
+      privileged: false
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: [ALL]
+    # The pods restart when the destination's settings change; the chart
+    # only watches its own ConfigMap.
+    podAnnotations:
+      hkc/destination-sha256: "{{ hkc_log_secret_data | to_json | hash('sha256') }}"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    env:
+      - name: NODE_NAME
+        valueFrom:
+          fieldRef:
+            fieldPath: spec.nodeName
+    daemonSetVolumes:
+      - name: varlog
+        hostPath:
+          path: /var/log
+          type: Directory
+      - name: runjournal
+        hostPath:
+          path: /run/log/journal
+          type: DirectoryOrCreate
+      - name: machineid
+        hostPath:
+          path: /etc/machine-id
+          type: File
+      - name: apiserverlogs
+        hostPath:
+          path: /var/lib/rancher/rke2/server/logs
+          type: DirectoryOrCreate
+      - name: state
+        hostPath:
+          path: /var/lib/hkc/fluent-bit
+          type: Directory
+    daemonSetVolumeMounts:
+      - name: varlog
+        mountPath: /var/log
+        readOnly: true
+      - name: runjournal
+        mountPath: /run/log/journal
+        readOnly: true
+      - name: machineid
+        mountPath: /etc/machine-id
+        readOnly: true
+      - name: apiserverlogs
+        mountPath: /var/lib/rancher/rke2/server/logs
+        readOnly: true
+      - name: state
+        mountPath: /var/lib/hkc-fluent-bit
+    extraVolumes:
+      - name: destination
+        secret:
+          secretName: hkc-log-destination
+          defaultMode: 256 # 0400
+    extraVolumeMounts:
+      - name: destination
+        mountPath: /fluent-bit/destination
+        readOnly: true
+    # LOG-4: every record goes to disk first (storage.type filesystem, synced)
+    # and stays there until the destination has taken it; retries never stop
+    # (Retry_Limit) and come at least once a minute after an outage
+    # (scheduler.cap). Only a full buffer drops the oldest records.
+    config:
+      service: |
+        [SERVICE]
+            Daemon Off
+            Flush 1
+            Log_Level info
+            Parsers_File /fluent-bit/etc/parsers.conf
+            HTTP_Server On
+            HTTP_Listen 0.0.0.0
+            HTTP_Port 2020
+            Health_Check On
+            storage.path /var/lib/hkc-fluent-bit/buffer
+            storage.sync full
+            storage.checksum On
+            storage.max_chunks_up 32
+            storage.backlog.mem_limit 16M
+            scheduler.cap 60
+      inputs: |
+        [INPUT]
+            Name tail
+            Tag hkc.audit
+            Path /var/lib/rancher/rke2/server/logs/audit.log
+            DB /var/lib/hkc-fluent-bit/tail-audit.db
+            DB.locking true
+            Buffer_Max_Size 8M
+            Skip_Long_Lines On
+            Refresh_Interval 10
+            storage.type filesystem
+        [INPUT]
+            Name tail
+            Tag hkc.auditd
+            Path /var/log/audit/audit.log
+            DB /var/lib/hkc-fluent-bit/tail-auditd.db
+            DB.locking true
+            Buffer_Max_Size 1M
+            Skip_Long_Lines On
+            Refresh_Interval 10
+            storage.type filesystem
+        [INPUT]
+            Name tail
+            Tag hkc.tetragon
+            Path /var/log/tetragon/*.log
+            DB /var/lib/hkc-fluent-bit/tail-tetragon.db
+            DB.locking true
+            Buffer_Max_Size 1M
+            Skip_Long_Lines On
+            Refresh_Interval 10
+            storage.type filesystem
+        [INPUT]
+            Name tail
+            Tag kube.*
+            Path /var/log/containers/*.log
+            multiline.parser cri
+            DB /var/lib/hkc-fluent-bit/tail-containers.db
+            DB.locking true
+            Buffer_Max_Size 1M
+            Skip_Long_Lines On
+            Refresh_Interval 10
+            storage.type filesystem
+        [INPUT]
+            Name systemd
+            Tag hkc.journal
+            DB /var/lib/hkc-fluent-bit/journal.db
+            Read_From_Tail On
+            storage.type filesystem
+      filters: |
+        [FILTER]
+            Name kubernetes
+            Match kube.*
+            Use_Tag_For_Meta On
+            Labels Off
+            Annotations Off
+        [FILTER]
+            Name modify
+            Match hkc.audit
+            Rename log message
+            Add hkc_app kube-apiserver-audit
+        [FILTER]
+            Name modify
+            Match hkc.auditd
+            Rename log message
+            Add hkc_app auditd
+        [FILTER]
+            Name modify
+            Match hkc.tetragon
+            Rename log message
+            Add hkc_app tetragon
+        [FILTER]
+            Name modify
+            Match hkc.journal
+            Rename MESSAGE message
+            Copy SYSLOG_IDENTIFIER hkc_app
+            Add hkc_app journal
+        [FILTER]
+            Name modify
+            Match kube.*
+            Rename log message
+            Add hkc_app container
+        [FILTER]
+            Name modify
+            Match *
+            Add hkc_node ${NODE_NAME}
+      # The output section is in the Secret: it may hold header values
+      # (SEC-7: no secrets in environment variables).
+      outputs: |
+        @INCLUDE /fluent-bit/destination/output.conf
+---
+# NET-2: the default deny applies here too. Fluent Bit reaches only
+# the destination (DNS is allowed cluster-wide); the kubelet reaches its
+# health endpoint.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: hkc-logging
+  namespace: hkc-logging
+spec:
+  endpointSelector: {}
+  ingress:
+    - fromEntities:
+        - host
+      toPorts:
+        - ports:
+            - port: "2020"
+              protocol: TCP
+  egress:
+    - toCIDR:
+{% for cidr in d.cidrs %}
+        - "{{ cidr }}"
+{% endfor %}
+      toPorts:
+        - ports:
+            - port: "{{ d.port }}"
+              protocol: TCP

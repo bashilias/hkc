@@ -1,0 +1,21 @@
+---
+namespace: bashilias
+name: hkc
+version: 0.1.0
+readme: README.md
+authors:
+  - bashilias
+description: Builds a hardened RKE2 cluster on Leap Micro in one run.
+license:
+  - Apache-2.0
+repository: https://github.com/bashilias/HKC
+tags:
+  - infrastructure
+  - security
+  - linux
+dependencies: {}
+build_ignore:
+  - .cache
+  - .github
+  - tests
+  - tools

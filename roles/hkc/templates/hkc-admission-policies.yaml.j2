@@ -1,0 +1,375 @@
+# Managed by HKC. Admission policies (Kubernetes' built-in
+# ValidatingAdmissionPolicy); reasons in documentation/hardening.md.
+---
+# NET-7: services stay inside the cluster unless the operator allows a
+# namespace to expose them, by labelling it hkc-allow-service-exposure=true.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-restrict-service-exposure
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["services"]
+  validations:
+    - expression: "object.spec.type != 'NodePort' && object.spec.type != 'LoadBalancer'"
+      message: >-
+        HKC: NodePort and LoadBalancer services need the namespace label
+        hkc-allow-service-exposure=true (NET-7). Use an Ingress instead.
+    - expression: "!has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0"
+      message: >-
+        HKC: external IPs need the namespace label hkc-allow-service-exposure=true (NET-7).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-restrict-service-exposure
+spec:
+  policyName: hkc-restrict-service-exposure
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: hkc-allow-service-exposure
+          operator: NotIn
+          values: ["true"]
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces + hkc_platform_namespaces %}
+            - "{{ ns }}"
+{% endfor %}
+---
+# WL-3, WL-4: every container runs with a read-only root file
+# system and a non-zero group and states its CPU and memory requests and a
+# memory limit. Namespaces labelled hkc-workload-exception=true are exempt and
+# listed in the audit (WL-2, WL-6).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-workload-rules
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  variables:
+    - name: containers
+      expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+    - name: podGroup
+      expression: >-
+        has(object.spec.securityContext) && has(object.spec.securityContext.runAsGroup)
+        ? object.spec.securityContext.runAsGroup : 0
+  validations:
+    - expression: >-
+        variables.containers.all(c, has(c.securityContext)
+        && has(c.securityContext.readOnlyRootFilesystem) && c.securityContext.readOnlyRootFilesystem)
+      message: >-
+        HKC: every container needs securityContext.readOnlyRootFilesystem: true (WL-3).
+        Mount an emptyDir where the program must write.
+    - expression: >-
+        variables.containers.all(c, (has(c.securityContext) && has(c.securityContext.runAsGroup)
+        ? c.securityContext.runAsGroup : variables.podGroup) != 0)
+      message: >-
+        HKC: set runAsGroup to a group other than 0, on the pod or every container (WL-3).
+    - expression: >-
+        variables.containers.all(c, has(c.resources) && has(c.resources.requests)
+        && 'cpu' in c.resources.requests && 'memory' in c.resources.requests
+        && has(c.resources.limits) && 'memory' in c.resources.limits)
+      message: >-
+        HKC: every container needs CPU and memory requests and a memory limit (WL-4).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-workload-rules
+spec:
+  policyName: hkc-workload-rules
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: hkc-workload-exception
+          operator: NotIn
+          values: ["true"]
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces + hkc_platform_namespaces %}
+            - "{{ ns }}"
+{% endfor %}
+---
+# WL-5: no workloads in the namespaces Kubernetes creates for itself.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-no-pods-in-builtin-namespaces
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "false"
+      message: "HKC: no workloads in default or kube-public (WL-5). Create a namespace for them."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-no-pods-in-builtin-namespaces
+spec:
+  policyName: hkc-no-pods-in-builtin-namespaces
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["default", "kube-public"]
+---
+# IAM-7: no long-lived service account token Secrets. Pods get short-lived
+# tokens bound to them; a Secret of this type never expires.
+{% if hkc_rancher_enabled %}
+# With Rancher on, Fleet creates such Secrets for its local agent in
+# fleet-local and in cluster-fleet-local-<id>, a name not known in advance;
+# hence a name check here and not in the binding.
+{% endif %}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-no-long-lived-tokens
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["secrets"]
+  validations:
+{% if hkc_rancher_enabled %}
+    - expression: >-
+        !has(object.type) || object.type != 'kubernetes.io/service-account-token'
+        || request.namespace == 'fleet-local'
+        || request.namespace.startsWith('cluster-fleet-local-')
+{% else %}
+    - expression: "!has(object.type) || object.type != 'kubernetes.io/service-account-token'"
+{% endif %}
+      message: >-
+        HKC: long-lived service account tokens are not allowed (IAM-7). Pods get
+        short-lived tokens automatically; for outside use, kubectl create token.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-no-long-lived-tokens
+spec:
+  policyName: hkc-no-long-lived-tokens
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces + hkc_platform_namespaces %}
+            - "{{ ns }}"
+{% endfor %}
+---
+# IAM-6: the default service account of every namespace, including namespaces
+# created later, mounts no token. Pods that need the API get their own account.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: hkc-default-sa-no-token
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["serviceaccounts"]
+  matchConditions:
+    - name: default-account-only
+      expression: "object.metadata.name == 'default'"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: "Object{automountServiceAccountToken: false}"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: hkc-default-sa-no-token
+spec:
+  policyName: hkc-default-sa-no-token
+---
+# IAM-6: a pod cannot ask for the default account's token anyway.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-no-default-token
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        (has(object.spec.serviceAccountName) && object.spec.serviceAccountName != '' &&
+        object.spec.serviceAccountName != 'default') ||
+        !has(object.spec.automountServiceAccountToken) ||
+        object.spec.automountServiceAccountToken == false
+      message: >-
+        HKC: pods may not mount the default service account's token (IAM-6). Give
+        the pod its own service account if it needs the Kubernetes API.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-no-default-token
+spec:
+  policyName: hkc-no-default-token
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces + hkc_platform_namespaces %}
+            - "{{ ns }}"
+{% endfor %}
+---
+# WL-1: a namespace label can lift pod security for that namespace, so
+# only platform namespaces may set anything weaker than "restricted".
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-pod-security-labels
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["namespaces"]
+  variables:
+    - name: labels
+      expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: >-
+        (!('pod-security.kubernetes.io/enforce' in variables.labels) ||
+        variables.labels['pod-security.kubernetes.io/enforce'] == 'restricted') &&
+        (!('pod-security.kubernetes.io/enforce-version' in variables.labels) ||
+        variables.labels['pod-security.kubernetes.io/enforce-version'] == 'latest')
+      message: >-
+        HKC: only platform namespaces may weaken pod security (WL-1). Leave the
+        pod-security.kubernetes.io/enforce label out or set it to restricted.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-pod-security-labels
+spec:
+  policyName: hkc-pod-security-labels
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces + hkc_platform_namespaces %}
+            - "{{ ns }}"
+{% endfor %}
+---
+# SC-1: outside the system namespaces, images come only from the
+# registries in hkc_image_registries and hkc_image_registries_extra. Covers
+# containers, init containers and ephemeral containers, on creation and when
+# an image is changed later. Images are compared in the full form the
+# container runtime uses: "nginx" is docker.io/library/nginx.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hkc-image-registries
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  # On a plain update only when an image changes, so pods that existed before
+  # a registry was removed from the list can still be labelled or deleted.
+  matchConditions:
+    - name: images-set-or-changed
+      expression: >-
+        request.operation == 'CREATE' || (has(request.subResource) && request.subResource == 'ephemeralcontainers')
+        || object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image)
+        || (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])
+        != (has(oldObject.spec.initContainers) ? oldObject.spec.initContainers.map(c, c.image) : [])
+  variables:
+    - name: allowed
+      expression: >-
+        {{ (hkc_image_registries + hkc_image_registries_extra) | to_json }}
+    - name: images
+      expression: >-
+        object.spec.containers.map(c, c.image)
+        + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])
+        + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
+    # The first path segment is a registry only if it has a dot or a colon or
+    # is "localhost"; otherwise the image is on Docker Hub and a name without
+    # a slash is in its "library".
+    - name: refs
+      expression: >-
+        variables.images.map(i,
+        !i.matches('^(localhost|[^/]*[.:][^/]*)/')
+        ? (i.contains('/') ? 'docker.io/' + i : 'docker.io/library/' + i)
+        : i.matches('^(docker[.]io|index[.]docker[.]io)/[^/]+$')
+        ? 'docker.io/library/' + i.substring(i.indexOf('/') + 1)
+        : i.startsWith('index.docker.io/') ? 'docker.io/' + i.substring(16) : i)
+    - name: refused
+      expression: "variables.refs.filter(r, !variables.allowed.exists(p, r.startsWith(p)))"
+  validations:
+    - expression: "size(variables.refused) == 0"
+      message: >-
+        HKC: images must come from an approved registry (SC-1). Add the
+        registry to hkc_image_registries_extra.
+      messageExpression: >-
+        'HKC: images must come from an approved registry (SC-1); not approved: '
+        + variables.refused.join(', ') + '. Add the registry to hkc_image_registries_extra.'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hkc-image-registries
+spec:
+  policyName: hkc-image-registries
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+{% for ns in hkc_system_namespaces %}
+            - "{{ ns }}"
+{% endfor %}

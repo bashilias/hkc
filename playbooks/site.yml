@@ -1,0 +1,12 @@
+---
+# Builds or upgrades the cluster one node at a time:
+# the first server, the other servers, then the agents. A node is finished,
+# Ready, before the next one starts, so a failure stops at one node.
+- name: Build a hardened RKE2 cluster
+  hosts: hkc_servers:hkc_agents
+  serial: 1
+  order: inventory
+  become: true
+  gather_facts: false
+  roles:
+    - bashilias.hkc.hkc

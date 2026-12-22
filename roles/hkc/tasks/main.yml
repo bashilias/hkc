@@ -1,0 +1,33 @@
+---
+- name: Check the node
+  ansible.builtin.import_tasks: node.yml
+
+- name: Prepare the host
+  ansible.builtin.import_tasks: host.yml
+
+- name: Install and start RKE2
+  ansible.builtin.import_tasks: rke2.yml
+
+- name: Storage
+  ansible.builtin.import_tasks: storage.yml
+  when: hkc_longhorn_enabled
+
+- name: Logs
+  ansible.builtin.import_tasks: logging.yml
+
+- name: Runtime detection
+  ansible.builtin.import_tasks: tetragon.yml
+  when: hkc_tetragon_enabled
+
+- name: Updates and reboots
+  ansible.builtin.import_tasks: updates.yml
+  when: hkc_kured_enabled
+
+# Manifests and API calls only: servers.
+- name: Supply chain
+  ansible.builtin.import_tasks: supply-chain.yml
+  when: hkc_rke2_node_role == 'server'
+
+- name: Rancher, the management UI
+  ansible.builtin.import_tasks: rancher.yml
+  when: hkc_rancher_enabled

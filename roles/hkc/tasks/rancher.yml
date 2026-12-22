@@ -1,0 +1,162 @@
+---
+# Rancher, the management UI, as an optional add-on. Reasons for every
+# setting in documentation/rancher.md. The chart and the
+# network rules go to every server's manifests folder; namespaces and Secrets
+# are written once, from the first server.
+
+- name: Check Rancher's settings
+  ansible.builtin.assert:
+    that:
+      - hkc_rancher_hostname is match('^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?[.])+[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$')
+      - hkc_rancher_hostname | length <= 253
+      - hkc_rancher_source_cidrs | length > 0
+      - hkc_ingress_cidrs | length > 0
+      - hkc_rancher_replicas | int >= 1
+    fail_msg: >-
+      Rancher needs hkc_rancher_hostname, a lower-case DNS name such as
+      rancher.example.org and at least one network in hkc_rancher_source_cidrs
+      (default: hkc_admin_cidrs). Rancher is reached through the ingress, so
+      hkc_ingress_cidrs must not be empty. See roles/hkc/defaults/main.yml.
+    quiet: true
+
+# The values themselves are never printed: a failed assertion shows only the
+# expression and the message.
+- name: Check Rancher's certificate and first password
+  ansible.builtin.assert:
+    that:
+      - hkc_rancher_tls.cert | default('') is search('-----BEGIN CERTIFICATE-----')
+      - hkc_rancher_tls.key | default('') is search('-----BEGIN [A-Z ]*PRIVATE KEY-----')
+      - hkc_rancher_tls.ca is not defined or hkc_rancher_tls.ca is search('-----BEGIN CERTIFICATE-----')
+      - hkc_rancher_bootstrap_password | length >= 12
+    fail_msg: >-
+      Rancher needs hkc_rancher_tls with cert and key in PEM (and ca only for a
+      private CA) and hkc_rancher_bootstrap_password of at least 12
+      characters, both from a vault.
+    quiet: true
+  when: hkc_rke2_node_role == 'server'
+
+- name: Install Rancher
+  when: hkc_rke2_node_role == 'server'
+  block:
+    - name: Create the chart folder
+      ansible.builtin.file:
+        path: /var/lib/hkc/charts
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    # SC-4: pinned version and SHA-256, the digest releases.rancher.com lists.
+    - name: Download Rancher's chart
+      ansible.builtin.get_url:
+        url: "{{ hkc_rancher_chart_url }}"
+        dest: "/var/lib/hkc/charts/rancher-{{ hkc_rancher_version }}.tgz"
+        checksum: "sha256:{{ hkc_rancher_chart_sha256 }}"
+        owner: root
+        group: root
+        mode: "0600"
+        timeout: 60
+      register: hkc_rancher_chart_download
+      until: hkc_rancher_chart_download is succeeded
+      retries: 4
+      delay: 15
+
+    - name: Read the chart
+      ansible.builtin.slurp:
+        src: "/var/lib/hkc/charts/rancher-{{ hkc_rancher_version }}.tgz"
+      register: hkc_rancher_chart
+
+    # The namespaces that run below "restricted" must carry their label
+    # before Rancher's pods are created and cattle-system must exist before
+    # its Secrets. The admission policy allows the labels once the updated
+    # platform namespace list has reached the API server, hence the retries.
+    - name: Create Rancher's namespaces with their pod security level
+      ansible.builtin.command:
+        argv: ["{{ hkc_rke2_kubectl }}", --kubeconfig, "{{ hkc_rke2_kubeconfig }}", apply, -f, "-"]
+        stdin: "{{ lookup('ansible.builtin.template', 'hkc-rancher-namespaces.yaml.j2') }}"
+      register: hkc_rancher_ns
+      until: hkc_rancher_ns.rc == 0
+      retries: 20
+      delay: 6
+      changed_when: "' created' in hkc_rancher_ns.stdout or ' configured' in hkc_rancher_ns.stdout"
+      when: hkc_rke2_is_first_server | bool
+
+    # Rancher reads this Secret before anything else and uses it only
+    # while it has no users. Never in the chart's values: those are a plain
+    # object in etcd and a file on the node.
+    - name: Store Rancher's first password
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: bootstrap-secret
+          namespace: cattle-system
+          data:
+            bootstrapPassword: "{{ hkc_rancher_bootstrap_password }}"
+      when: hkc_rke2_is_first_server | bool
+
+    # The operator's certificate, served by Traefik.
+    - name: Store Rancher's certificate
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: tls-rancher-ingress
+          namespace: cattle-system
+          type: kubernetes.io/tls
+          data:
+            tls.crt: "{{ hkc_rancher_tls.cert }}"
+            tls.key: "{{ hkc_rancher_tls.key }}"
+      when: hkc_rke2_is_first_server | bool
+
+    - name: Store the private CA of Rancher's certificate
+      ansible.builtin.include_tasks: secret.yml
+      vars:
+        hkc_secret:
+          name: tls-ca
+          namespace: cattle-system
+          data:
+            cacerts.pem: "{{ hkc_rancher_tls.ca }}"
+      when: hkc_rke2_is_first_server | bool and hkc_rancher_tls.ca is defined
+
+    - name: Configure Rancher
+      ansible.builtin.template:
+        src: hkc-rancher.yaml.j2
+        dest: /var/lib/rancher/rke2/server/manifests/hkc-rancher.yaml
+        owner: root
+        group: root
+        mode: "0600"
+
+    # Rancher installs its webhook itself once it runs. The API server calls
+    # the webhook on many requests, so the run waits for both.
+    - name: Wait until Rancher runs
+      when: hkc_rke2_is_first_server | bool
+      block:
+        - name: Wait for Rancher and its webhook
+          ansible.builtin.shell:
+            cmd: |
+              set -euo pipefail
+              k() { {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} -n cattle-system "$@"; }
+              k rollout status deployment/rancher --timeout=30s
+              k rollout status deployment/rancher-webhook --timeout=30s
+            executable: /bin/bash
+          register: hkc_rancher_ready
+          until: hkc_rancher_ready.rc == 0
+          retries: 60
+          delay: 15
+          changed_when: false
+      rescue:
+        - name: Collect why Rancher does not run
+          ansible.builtin.shell:
+            cmd: |
+              set -o pipefail
+              k() { {{ hkc_rke2_kubectl }} --kubeconfig {{ hkc_rke2_kubeconfig }} "$@"; }
+              k -n kube-system logs job/helm-install-rancher --tail=30
+              k -n cattle-system get pods -o wide
+              k -n cattle-system get events --sort-by=.lastTimestamp | tail -n 30
+              k -n cattle-system logs deployment/rancher -c rancher --tail=40
+            executable: /bin/bash
+          register: hkc_rancher_why
+          changed_when: false
+          failed_when: false
+        - name: Fail with what was collected
+          ansible.builtin.fail:
+            msg: "Rancher is not running.\n{{ hkc_rancher_why.stdout }}\n{{ hkc_rancher_why.stderr }}"
