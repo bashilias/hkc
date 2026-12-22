@@ -1,0 +1,98 @@
+---
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 2 * * *" # nightly, against the newest Leap Micro and RKE2 1.37 build
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint
+        run: tools/in-container.sh tools/lint.sh
+
+  vm-test:
+    name: Test in a VM
+    needs: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Allow access to KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # The VM's disk lives on the runner and Trivy's database alone unpacks to
+      # about 1 GB. The runner image carries toolchains this job never uses.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      # The image comes from the openSUSE mirrors, which are sometimes too slow
+      # for a CI job. The cache only saves the download: image.sh checks the
+      # signature and checksum on every run, cached or not.
+      - name: Find the newest Leap Micro image
+        id: image
+        run: echo "name=$(tests/vm/image.sh --name)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the image from the cache
+        id: image-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/vm/openSUSE-Leap-Micro*
+          key: leap-micro-${{ steps.image.outputs.name }}
+
+      - name: Download and verify the image
+        run: tools/in-container.sh tests/vm/image.sh
+
+      - name: Save the image in the cache
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/vm/openSUSE-Leap-Micro*
+          key: leap-micro-${{ steps.image.outputs.name }}
+
+      - name: Build the cluster in a VM and check it
+        run: tools/in-container.sh tests/vm/run.sh
+
+      - name: Upload logs and the benchmark report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vm-test
+          path: |
+            .cache/vm/*.log
+            .cache/vm/audit*/*.json
+          if-no-files-found: ignore
+          retention-days: 14

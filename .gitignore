@@ -1,0 +1,5 @@
+# VM images, logs and build output. Never commit.
+.cache/
+*.tar.gz
+.ansible/
+hkc-audit/

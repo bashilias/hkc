@@ -1,0 +1,8 @@
+---
+profile: production
+exclude_paths:
+  - .cache/
+  - .github/
+# Release notes live in documentation/versions.md, not in a CHANGELOG file.
+skip_list:
+  - galaxy[no-changelog]
